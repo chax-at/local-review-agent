@@ -62,9 +62,6 @@ services:
       # Same absolute paths in host, bot and dind — see the note at the top.
       WORK_DIR: ${PWD}/repos
       TMPDIR: ${PWD}/tmp
-      # `npm view` at startup writes its cache under $HOME, which is in the
-      # container layer on the host's root disk. Keep it on the instance disk.
-      npm_config_cache: ${PWD}/tmp/.npm
     volumes:
       - ${PWD}/repos:${PWD}/repos
       - ${PWD}/tmp:${PWD}/tmp

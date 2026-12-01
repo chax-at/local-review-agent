@@ -37,6 +37,19 @@ describe('readPiOutput', () => {
     expect(out.startsWith('second') || out.startsWith('third')).toBe(true);
   });
 
+  it('refuses a symlink, so the container cannot make the host read another file', () => {
+    const secret = path.join(dir, 'secret.txt');
+    fs.writeFileSync(secret, 'API_KEY=abc');
+    const link = path.join(dir, 'lgr-pi-out.log');
+    fs.symlinkSync(secret, link);
+
+    expect(() => readPiOutput(link, 1024)).toThrowError(/ELOOP/);
+  });
+
+  it('refuses a directory', () => {
+    expect(() => readPiOutput(dir, 1024)).toThrowError(/not a regular file/);
+  });
+
   it('propagates ENOENT so the caller can retry a missing file', () => {
     expect(() => readPiOutput(path.join(dir, 'gone.log'), 1024)).toThrowError(/ENOENT/);
   });
@@ -62,6 +75,19 @@ describe('describeOutputReadFailure', () => {
     expect(msg).toMatch(/workspace/i);
     expect(msg).toMatch(/removed|wiped|no longer exists/i);
     expect(msg).toContain(gone);
+  });
+
+  it('does not report the size of the file behind a symlink', () => {
+    const secret = path.join(dir, 'secret.txt');
+    fs.writeFileSync(secret, 'API_KEY=abc');
+    const link = path.join(dir, 'lgr-pi-out.log');
+    fs.symlinkSync(secret, link);
+    const err = Object.assign(new Error('ELOOP: too many symbolic links'), { code: 'ELOOP' });
+
+    const msg = describeOutputReadFailure(err, dir, link);
+
+    expect(msg).toMatch(/not a regular file/);
+    expect(msg).not.toMatch(/bytes/);
   });
 
   it('reports the surviving directory contents when only the log is missing', () => {

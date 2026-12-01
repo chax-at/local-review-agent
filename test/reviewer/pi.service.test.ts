@@ -6,6 +6,7 @@ import {
   parsePiFindings,
   aggregateUsageFromPiOutput,
   buildLintScript,
+  writableRepoMounts,
   buildBatchScript,
   assertPiProducedResponse,
   buildProviderEnvArgs,
@@ -15,7 +16,7 @@ import {
   parsePiVerifications,
   extractVerifications,
 } from '../../src/reviewer/pi.service';
-import { LINTER_TONE } from '../../src/reviewer/personas';
+import { LINTER_TONE, UNTRUSTED_CONTENT_RULE } from '../../src/reviewer/personas';
 
 describe('parsePiFindings', () => {
   it('should extract findings from pi JSON output', () => {
@@ -31,6 +32,38 @@ describe('parsePiFindings', () => {
     expect(findings[0].filePath).toBe('src/foo.ts');
     expect(findings[0].severity).toBe('suggestion');
     expect(findings[1].severity).toBe('concern');
+  });
+
+  // Fable 5.2 wraps its answer in a ```json fence; production lost all findings of such runs.
+  it('extracts findings from an answer in a ```json code fence', () => {
+    const piOutput =
+      '```json\n{"findings": [{"filePath": "backend/src/route/route.service.ts", "line": 2224, "severity": "note", "comment": "No NOT_DELETED filter"}]}\n```';
+
+    expect(parsePiFindings(piOutput)).toEqual([
+      {
+        filePath: 'backend/src/route/route.service.ts',
+        line: 2224,
+        severity: 'note',
+        comment: 'No NOT_DELETED filter',
+      },
+    ]);
+  });
+
+  // A comment can quote code in a ``` fence; that fence is not the answer.
+  const snippetFinding = {
+    filePath: 'a.ts',
+    line: 3,
+    severity: 'note',
+    comment: 'Use this:\n```ts\nfoo();\n```\ninstead',
+  };
+
+  it('extracts findings from bare JSON whose comment contains a code fence', () => {
+    expect(parsePiFindings(JSON.stringify({ findings: [snippetFinding] }))).toEqual([snippetFinding]);
+  });
+
+  it('extracts findings from a ```json fence whose comment contains a code fence', () => {
+    const piOutput = `\`\`\`json\n${JSON.stringify({ findings: [snippetFinding] }, null, 2)}\n\`\`\``;
+    expect(parsePiFindings(piOutput)).toEqual([snippetFinding]);
   });
 
   it('should normalize freeform severity values', () => {
@@ -88,6 +121,22 @@ describe('aggregateUsageFromPiOutput', () => {
   it('accepts pi native input / output keys', () => {
     const out = '{"type":"message_end","usage":{"input":7943,"output":2152,"cacheRead":0,"totalTokens":10095}}';
     expect(aggregateUsageFromPiOutput(out)).toEqual({ inputTokens: 7943, outputTokens: 2152 });
+  });
+
+  // pi 1.x moves almost the whole prompt into cacheWrite and cacheRead; `input` keeps only a few tokens.
+  it('counts the cached prompt tokens of pi as input tokens', () => {
+    const out =
+      '{"type":"message_end","message":{"role":"assistant","usage":{"input":3,"output":29,"cacheRead":1266,"cacheWrite":58,"totalTokens":1356}}}';
+    expect(aggregateUsageFromPiOutput(out)).toEqual({ inputTokens: 1327, outputTokens: 29 });
+  });
+});
+
+describe('writableRepoMounts', () => {
+  it('mounts the clone writable and its .git directory read-only on top', () => {
+    expect(writableRepoMounts('/work/P/repo')).toEqual([
+      { host: '/work/P/repo', container: '/repo' },
+      { host: '/work/P/repo/.git', container: '/repo/.git', readonly: true },
+    ]);
   });
 });
 
@@ -192,6 +241,7 @@ describe('buildVerifyPrompt', () => {
   it('instructs pi to verify without modifying files, and specifies the JSON shape', () => {
     const prompt = buildVerifyPrompt();
     expect(prompt).toContain('Do not modify any files');
+    expect(prompt).toContain(UNTRUSTED_CONTENT_RULE);
     expect(prompt).toContain('"supported"');
     expect(prompt).toContain('"evidence"');
     expect(prompt).toContain(LINTER_TONE);
@@ -210,6 +260,18 @@ describe('parsePiVerifications', () => {
       { index: 0, supported: true, evidence: 'the null check is present at line 12' },
       { index: 1, supported: false, evidence: 'no such branch exists' },
     ]);
+  });
+
+  it('parses verification results in a ```json code fence', () => {
+    const text = '```json\n{"results": [{"index": 0, "supported": true, "evidence": "line 12"}]}\n```';
+    expect(parsePiVerifications(text)).toEqual([{ index: 0, supported: true, evidence: 'line 12' }]);
+  });
+
+  it('parses results whose evidence quotes code in a ``` fence, bare and in a ```json fence', () => {
+    const results = [{ index: 0, supported: true, evidence: 'line 12:\n```ts\nif (x) return;\n```' }];
+    const bare = JSON.stringify({ results });
+    expect(parsePiVerifications(bare)).toEqual(results);
+    expect(parsePiVerifications(`\`\`\`json\n${bare}\n\`\`\``)).toEqual(results);
   });
 
   it('skips malformed entries', () => {
@@ -264,38 +326,34 @@ describe('extractVerifications', () => {
 
 describe('buildProviderEnvArgs', () => {
   it('passes the Anthropic key under ANTHROPIC_API_KEY and no base (built-in)', () => {
-    expect(buildProviderEnvArgs('anthropic', 'sk-ant-x', 'https://api.anthropic.com/v1/', 'claude-opus-4-8')).toEqual([
+    expect(buildProviderEnvArgs('anthropic', 'sk-ant-x', 'https://api.anthropic.com/v1/')).toEqual([
       '-e',
       'ANTHROPIC_API_KEY=sk-ant-x',
     ]);
   });
 
   it('passes the Gemini key under GEMINI_API_KEY and no base (built-in)', () => {
-    expect(
-      buildProviderEnvArgs(
-        'google',
-        'g-key',
-        'https://generativelanguage.googleapis.com/v1beta/openai',
-        'gemini-3.1-pro',
-      ),
-    ).toEqual(['-e', 'GEMINI_API_KEY=g-key']);
+    expect(buildProviderEnvArgs('google', 'g-key', 'https://generativelanguage.googleapis.com/v1beta/openai')).toEqual([
+      '-e',
+      'GEMINI_API_KEY=g-key',
+    ]);
   });
 
-  it('keeps Azure key, base URL, and model env vars for azure-openai-responses', () => {
-    expect(
-      buildProviderEnvArgs('azure-openai-responses', 'az-key', 'https://x.openai.azure.com/openai/v1', 'gpt-5.5-1'),
-    ).toEqual([
+  it('keeps the Azure key and base URL env vars for azure', () => {
+    expect(buildProviderEnvArgs('azure', 'az-key', 'https://x.openai.azure.com/openai/v1')).toEqual([
       '-e',
       'AZURE_OPENAI_API_KEY=az-key',
       '-e',
       'AZURE_OPENAI_BASE_URL=https://x.openai.azure.com/openai/v1',
-      '-e',
-      'AZURE_OPENAI_MODEL=gpt-5.5-1',
     ]);
   });
 
+  it('passes the Meta key under META_API_KEY', () => {
+    expect(buildProviderEnvArgs('meta', 'm-key', 'https://api.meta.example/v1/')).toEqual(['-e', 'META_API_KEY=m-key']);
+  });
+
   it('omits the key env var when no API key is configured', () => {
-    expect(buildProviderEnvArgs('anthropic', '', '', 'claude-opus-4-8')).toEqual([]);
+    expect(buildProviderEnvArgs('anthropic', '', '')).toEqual([]);
   });
 });
 
@@ -339,5 +397,6 @@ describe('buildImplementPrompt', () => {
     expect(prompt).toContain('Do not commit');
     expect(prompt.toLowerCase()).toContain('summary');
     expect(prompt).toContain('untrusted user input');
+    expect(prompt).toContain(UNTRUSTED_CONTENT_RULE);
   });
 });

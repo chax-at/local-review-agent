@@ -1,6 +1,6 @@
 import { SecureTCPTransport, TCPTransport } from '@chax-at/gelf-client';
 import LogSink, { ConsoleLogDrain, GelfLogDrain, LogLevel, OpenTelemetryLogDrain } from '@chax-at/log-sink';
-import { logs } from '@opentelemetry/api-logs';
+import { logs } from '@opentelemetry/api';
 import config from '../safe-config';
 import { ErrorTelemetryDrain } from './error-telemetry.drain';
 

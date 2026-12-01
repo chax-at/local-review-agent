@@ -147,6 +147,16 @@ describe('GitService', () => {
       expect(treeMutatingCalls()).toHaveLength(0);
     });
 
+    it('reads the working tree status without a look into submodules', () => {
+      mockGitState({ currentBranch: 'feature', head: 'abc123', remoteHead: 'abc123', status: '' });
+      gitService.resetToRemoteBranch('PROJ', 'repo', 'feature');
+      expect(execFileSync).toHaveBeenCalledWith(
+        'git',
+        ['status', '--porcelain', '--ignore-submodules=all'],
+        expect.any(Object),
+      );
+    });
+
     it('performs the full reset when HEAD differs from origin/<branch>', () => {
       mockGitState({ currentBranch: 'feature', head: 'abc123', remoteHead: 'def456' });
       gitService.resetToRemoteBranch('PROJ', 'repo', 'feature');
@@ -182,16 +192,54 @@ describe('GitService', () => {
     });
   });
 
+  describe('countCommits', () => {
+    it('counts the commits that the source branch has and the target branch does not', () => {
+      (execFileSync as any).mockReturnValue(Buffer.from('137\n'));
+      const count = gitService.countCommits('PROJ', 'repo', 'release', 'master');
+      expect(execFileSync).toHaveBeenCalledWith(
+        'git',
+        ['rev-list', '--count', 'origin/release..origin/master'],
+        expect.any(Object),
+      );
+      expect(count).toBe(137);
+    });
+  });
+
   describe('getDiff', () => {
     it('should call git diff with correct refs', () => {
       (execFileSync as any).mockReturnValue(Buffer.from('diff output'));
       const diff = gitService.getDiff('PROJ', 'repo', 'main', 'feature-branch');
       expect(execFileSync).toHaveBeenCalledWith(
         'git',
-        ['diff', 'origin/main...origin/feature-branch'],
+        ['diff', '--no-ext-diff', '--no-textconv', 'origin/main...origin/feature-branch'],
         expect.any(Object),
       );
       expect(diff).toBe('diff output');
+    });
+
+    it('reads a file from a branch without text conversion filters', () => {
+      (execFileSync as any).mockReturnValue(Buffer.from('content'));
+      expect(gitService.getFileFromBranch('PROJ', 'repo', 'main', 'CLAUDE.md')).toBe('content');
+      expect(execFileSync).toHaveBeenCalledWith(
+        'git',
+        ['show', '--no-ext-diff', '--no-textconv', 'origin/main:CLAUDE.md'],
+        expect.any(Object),
+      );
+    });
+
+    it('turns hooks, the file-system monitor and the submodule fetch off for every git call', () => {
+      (execFileSync as any).mockReturnValue(Buffer.from(''));
+      gitService.getDiff('PROJ', 'repo', 'main', 'feature-branch');
+      const opts = (execFileSync as any).mock.calls.at(-1)[2];
+      expect(opts.env).toMatchObject({
+        GIT_CONFIG_COUNT: '3',
+        GIT_CONFIG_KEY_0: 'core.fsmonitor',
+        GIT_CONFIG_VALUE_0: 'false',
+        GIT_CONFIG_KEY_1: 'core.hooksPath',
+        GIT_CONFIG_VALUE_1: '/dev/null',
+        GIT_CONFIG_KEY_2: 'fetch.recurseSubmodules',
+        GIT_CONFIG_VALUE_2: 'false',
+      });
     });
   });
 

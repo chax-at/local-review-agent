@@ -11,6 +11,7 @@ import { ReviewerService, type IReviewModel } from './reviewer/reviewer.service'
 import { GitService } from './reviewer/git.service';
 import { PiService } from './reviewer/pi.service';
 import { ensurePiRunnerImage } from './reviewer/pi-runner-image';
+import { loginToDockerRegistry } from './reviewer/docker-registry-login';
 import { LlmClient, type ILlmConfig } from './reviewer/llm-client';
 import { MultiModelValidator } from './reviewer/multi-model-validator';
 import { InfoGatherer } from './reviewer/info-gatherer';
@@ -43,6 +44,7 @@ export function requireNonEmpty(value: string, envVarName: string): string {
 export async function buildAndStart(input: IBootstrapInput): Promise<void> {
   const { provider, botUsername, gitConfig } = input;
 
+  loginToDockerRegistry(config.get('DockerRegistry'));
   ensurePiRunnerImage();
 
   const intervalMs = config.get('Polling.IntervalMs');
@@ -335,6 +337,14 @@ export async function buildAndStart(input: IBootstrapInput): Promise<void> {
     intervalMs,
     heartbeat,
     ticketsEnabled ? ticketService : null,
+    {
+      markers: config
+        .get('Review.SkipMarkers')
+        .split(',')
+        .map((marker) => marker.trim())
+        .filter(Boolean),
+      maxCommits: config.get('Review.MaxAutoReviewCommits'),
+    },
   );
 
   const shutdown = (): void => {

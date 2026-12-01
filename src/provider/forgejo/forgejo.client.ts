@@ -42,6 +42,26 @@ import type {
 const PAGE_LIMIT = 50;
 /** Guard against a server that ignores `page`: never loop forever. */
 const MAX_PAGES = 200;
+/** Max length of the error body that goes into an error message. */
+const ERROR_REASON_MAX = 200;
+
+/**
+ * The reason of a failed request: Forgejo's JSON `message` (for example the missing
+ * token scope of a 403), else the raw body. One line, cut to ERROR_REASON_MAX.
+ * Empty when the body cannot be read.
+ */
+const readErrorReason = async (response: Response): Promise<string> => {
+  const text = await response.text().catch(() => '');
+  let reason = text;
+  try {
+    const parsed = JSON.parse(text) as { message?: unknown } | null;
+    if (typeof parsed?.message === 'string') reason = parsed.message;
+  } catch {
+    // Not JSON: keep the raw body.
+  }
+  const flat = reason.replace(/\s+/g, ' ').trim();
+  return flat.length > ERROR_REASON_MAX ? `${flat.slice(0, ERROR_REASON_MAX)}…` : flat;
+};
 
 /** Lookup tables of one PR, refreshed by every getComments call. */
 interface IPrCommentIndex {
@@ -153,10 +173,12 @@ export class ForgejoProvider implements IGitProvider {
 
     if (!response || !response.ok) {
       const status = response?.status ?? 0;
+      const reason = response ? await readErrorReason(response) : '';
+      const detail = reason ? `: ${reason}` : '';
       if (status === 401 || status === 403) {
-        throw new GitProviderAuthError(`Forgejo auth failed (${status}). Check FORGEJO_TOKEN.`);
+        throw new GitProviderAuthError(`Forgejo auth failed (${status}) for ${url}${detail}. Check FORGEJO_TOKEN.`);
       }
-      throw new Error(`Forgejo API error: ${status} for ${url}`);
+      throw new Error(`Forgejo API error: ${status} for ${url}${detail}`);
     }
 
     const header = response.headers?.get('x-total-count');
@@ -202,10 +224,13 @@ export class ForgejoProvider implements IGitProvider {
   }
 
   // ── Discovery ─────────────────────────────────────────────────────
-  /** Every owner (org or user) of a non-archived, non-mirror repo the bot can see is one "project". */
+  /**
+   * Every owner (org or user) of a repo the bot can see is one "project". Archived repos,
+   * mirrors, empty repos and repos with pull requests turned off are skipped.
+   */
   public async listProjects(): Promise<IProject[]> {
     const repos = await this.fetchAllPages<IForgejoRepository>('/user/repos');
-    this.repoCache = repos.filter((r) => !r.archived && !r.mirror);
+    this.repoCache = repos.filter((r) => !r.archived && !r.mirror && !r.empty && r.has_pull_requests !== false);
     const owners = [...new Set(this.repoCache.map((r) => r.owner.login))];
     return owners.map((key) => ({ key, name: key }));
   }

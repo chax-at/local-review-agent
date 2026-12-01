@@ -29,12 +29,19 @@
     "ApiToken": "",
     "ProjectKeys": ""
   },
+  "DockerRegistry": {
+    "Host": "",
+    "Username": "",
+    "Password": ""
+  },
   "Review": {
     "MaxDiffLines": 5000,
     "MaxFileLines": 1000,
     "MaxInfoTokens": 8000,
     "MaxExplorationTokens": 50000,
     "MaxValidators": 2,
+    "SkipMarkers": "main to release merge,master to release merge",
+    "MaxAutoReviewCommits": 100,
     "SecurityScannersEnabled": false,
     "AlwaysJudge": false,
     "JudgeModelSlot": 0,
@@ -58,7 +65,7 @@
     "Review": false,
     "Validate": true,
     "Roles": "generic",
-    "Provider": "azure-openai-responses",
+    "Provider": "azure",
     "DockerImage": "lgr-pi-runner:latest",
     "TimeoutMs": 300000
   },
@@ -75,7 +82,7 @@
     "Review": false,
     "Validate": true,
     "Roles": "generic",
-    "Provider": "azure-openai-responses",
+    "Provider": "azure",
     "DockerImage": "lgr-pi-runner:latest",
     "TimeoutMs": 300000
   },
@@ -92,7 +99,7 @@
     "Review": false,
     "Validate": true,
     "Roles": "generic",
-    "Provider": "azure-openai-responses",
+    "Provider": "azure",
     "DockerImage": "lgr-pi-runner:latest",
     "TimeoutMs": 300000
   },
@@ -109,7 +116,7 @@
     "Review": false,
     "Validate": true,
     "Roles": "generic",
-    "Provider": "azure-openai-responses",
+    "Provider": "azure",
     "DockerImage": "lgr-pi-runner:latest",
     "TimeoutMs": 300000
   },
@@ -126,7 +133,7 @@
     "Review": false,
     "Validate": true,
     "Roles": "generic",
-    "Provider": "azure-openai-responses",
+    "Provider": "azure",
     "DockerImage": "lgr-pi-runner:latest",
     "TimeoutMs": 300000
   },

@@ -1,4 +1,3 @@
-import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import LogSink from '@chax-at/log-sink';
 import { TraceTags } from '../log/tags';
@@ -25,19 +24,37 @@ import { pidIsAlive, pruneTempRoot, TEMP_DIR_STALE_AFTER_MS } from '../temp-dir'
 import { MentionRouter } from './mention-router';
 import { executeMentionTool } from './mention-executor';
 import { buildMentionContext, sliceCodeAroundLine, type IMentionContext } from './mention-context';
+import { hasBotReviewForCommit } from '../reviewer/review-marker';
+import {
+  REVIEW_SKIPPED_MARKER,
+  buildReviewSkippedComment,
+  findMergePrReason,
+  type IReviewSkipConfig,
+} from './review-skip';
 import type { ICarrotConfig } from '../config/carrot-config.types';
 import { shutdownInstrumentation } from '../instrumentation/instrumentation';
 import { ATTR_VCS_CHANGE_ID, ATTR_VCS_REPOSITORY_NAME, runInRootSpan } from '../instrumentation/tracing';
 
 /**
- * How many times a failing auto-review is retried (one attempt per poll cycle)
- * before giving up. Every retry costs a full review's LLM spend across all
- * active models, so an uncapped retry loop on a persistently broken PR would
- * burn money every cycle forever. After the cap, the PR's failure comment
- * (updated in-place each attempt) remains visible and an explicit `@mention`
- * review still works.
+ * How many times an auto-review starts without finishing (one attempt per poll
+ * cycle) before giving up. An attempt counts when it starts, so a process that
+ * dies during the review also uses one. Every retry costs a full review's LLM
+ * spend across all active models, so an uncapped retry loop on a persistently
+ * broken PR would burn money every cycle forever. After the cap, the PR's
+ * failure comment (updated in-place each attempt) remains visible and an
+ * explicit `@mention` review still works.
  */
 export const MAX_AUTO_REVIEW_ATTEMPTS = 3;
+
+/**
+ * How many times the work for one @mention starts. The attempt is saved before
+ * the work starts, so it also counts when the process dies during the work (for
+ * example out of memory). Without this cap, such a mention starts again after
+ * each restart, and the poller never gets to the PRs and repos after it. A stop
+ * for a deploy during the work also uses an attempt: the synchronous pi run
+ * blocks the SIGTERM handler until docker kills the process.
+ */
+export const MAX_MENTION_ATTEMPTS = 2;
 
 /** Union of processed mention ids, oldest first, capped to the newest 200. */
 const mergeProcessedIds = (previous: number[], added: number[]): number[] =>
@@ -54,6 +71,7 @@ export class PollerService {
   private readonly intervalMs: number;
   private readonly heartbeat: () => void;
   private readonly ticketService: { pollTickets(): Promise<void> } | null;
+  private readonly reviewSkip: IReviewSkipConfig;
   private shutdownRequested = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -69,6 +87,8 @@ export class PollerService {
     heartbeat: () => void,
     /** Flow 4. null when Jira or the implement model is not configured. */
     ticketService: { pollTickets(): Promise<void> } | null = null,
+    /** Without a config, only the main-branch rule applies: no marker texts, no commit limit. */
+    reviewSkip: IReviewSkipConfig = { markers: [], maxCommits: 0 },
   ) {
     this.provider = provider;
     this.state = state;
@@ -80,6 +100,7 @@ export class PollerService {
     this.intervalMs = intervalMs;
     this.heartbeat = heartbeat;
     this.ticketService = ticketService;
+    this.reviewSkip = reviewSkip;
   }
 
   public async start(): Promise<void> {
@@ -116,7 +137,7 @@ export class PollerService {
       await runInRootSpan('poll cycle', {}, () => this.pollCycle());
     } catch (err) {
       if (err instanceof GitProviderAuthError) {
-        // The ended poll cycle span has the error status, so the shutdown exports its trace
+        // The ended poll cycle span has the error status, so its trace is exported; the shutdown flushes it
         await shutdownInstrumentation();
         process.exit(1);
       }
@@ -258,6 +279,7 @@ export class PollerService {
         );
 
         for (const mention of mentions) {
+          if (!(await this.startMentionAttempt(project, slug, mention))) continue;
           try {
             await runInRootSpan(
               'PR mention',
@@ -266,22 +288,20 @@ export class PollerService {
             );
           } catch (err) {
             // dispatchMention has already posted ❌ Failed: <err> to the user
-            // before re-throwing. We catch here so a single mention failure
-            // doesn't skip updatePrState below — otherwise the same mention
-            // would re-fire on every subsequent poll.
+            // before re-throwing. We catch here so that a single mention
+            // failure still reaches finishMention below and the other mentions.
             LogSink.warn(
               `PR #${pr.id}: mention ${mention.commentId ?? '(none)'} dispatch failed: ${err}`,
               TraceTags.POLLER,
             );
           }
+          // Saved at once: if a later mention or the auto-review kills the
+          // process, this mention does not run again.
+          this.finishMention(mention);
         }
 
         // ── Auto-review (first time only) ──
-        // Mentions above are already dispatched; a failing review must still record them.
-        await this.autoReviewPr(project, slug, repoKey, pr, carrotConf, prState, latestCommit, {
-          newProcessedIds,
-          maxActivityId,
-        });
+        await this.autoReviewPr(project, slug, repoKey, pr, carrotConf, prState, latestCommit, { maxActivityId });
 
         await this.updatePrState(
           project,
@@ -369,7 +389,8 @@ export class PollerService {
   /**
    * Auto-review gate + retry bookkeeping for one PR, shared by the normal
    * (config-gated) poll path and `pollReviewerTriggeredOnly`. Fires when not
-   * a draft, never yet reviewed, under the retry cap, and EITHER
+   * a draft, not a merge PR (see `skipsAutoReview`), never yet reviewed,
+   * under the retry cap, and EITHER
    * `carrotConf.prReview` is on OR the bot is explicitly listed as this PR's
    * reviewer (which overrides just that one flag, not the retry cap or the
    * draft/already-reviewed checks).
@@ -377,12 +398,12 @@ export class PollerService {
    * Retries on failure, at most MAX_AUTO_REVIEW_ATTEMPTS times (each retry
    * costs a full review's LLM spend). The failure comment is updated in-place
    * each attempt, no spam. lastReviewedCommit === '' marks "seen but not yet
-   * successfully reviewed". Throws on failure (after recording the attempt)
+   * successfully reviewed". Throws on failure (the attempt is already saved)
    * so the caller's per-PR catch can skip the rest of that PR's cycle.
    *
-   * `dispatchedMentions` are the mentions the caller dispatched earlier in this
-   * cycle (and the highest activity id it scanned). The failure path records
-   * them, so the next cycle does not dispatch them again.
+   * `dispatchedMentions` holds the highest activity id that the caller scanned
+   * for mentions earlier in this cycle. Not set where mentions are not
+   * dispatched (`pollReviewerTriggeredOnly`).
    */
   private async autoReviewPr(
     project: string,
@@ -392,60 +413,103 @@ export class PollerService {
     carrotConf: ICarrotConfig,
     prState: IPrState | undefined,
     latestCommit: string,
-    dispatchedMentions: { newProcessedIds: number[]; maxActivityId: number } = {
-      newProcessedIds: [],
-      maxActivityId: 0,
-    },
+    dispatchedMentions?: { maxActivityId: number },
   ): Promise<void> {
     const reviewFailures = prState?.reviewFailures ?? 0;
     const autoReviewEnabled = carrotConf.prReview || this.isBotReviewer(pr);
-    if (pr.draft || !autoReviewEnabled || prState?.lastReviewedCommit || reviewFailures >= MAX_AUTO_REVIEW_ATTEMPTS) {
+    if (pr.draft || !autoReviewEnabled || prState?.lastReviewedCommit) return;
+    if (reviewFailures >= MAX_AUTO_REVIEW_ATTEMPTS) {
+      LogSink.warn(
+        `PR #${pr.id}: auto-review did not finish in ${reviewFailures} attempt(s), giving up (mention @${this.botUsername} to retry)`,
+        TraceTags.POLLER,
+      );
       return;
     }
 
     const isFinalAttempt = reviewFailures + 1 >= MAX_AUTO_REVIEW_ATTEMPTS;
+    // Count the attempt before it starts (a failing skip check included), so
+    // the retry loop is bounded also when the process dies during the review.
+    // updatePrState clears the count after a finished or skipped review.
+    this.persistPrState(repoKey, pr.id, (current) => ({
+      lastActivityId: Math.max(current?.lastActivityId ?? 0, dispatchedMentions?.maxActivityId ?? 0),
+      reviewFailures: reviewFailures + 1,
+    }));
+    if (await this.skipsAutoReview(project, slug, pr, dispatchedMentions !== undefined)) return;
+    await this.reviewer.reviewPr(
+      project,
+      slug,
+      pr.id,
+      pr.targetBranch,
+      pr.sourceBranch,
+      carrotConf.dockerImage,
+      carrotConf.rulesFiles,
+      carrotConf.generateFixPrompts,
+      latestCommit,
+      true, // auto-review: skip if a bot review for this commit is already on the PR
+      isFinalAttempt,
+    );
+  }
+
+  /**
+   * True when the PR gets no auto-review because it merges already-reviewed
+   * work, e.g. main → release. Two rules, in this order:
+   *
+   *  1. The source branch is the main branch, or the PR title/description
+   *     contains a marker text: skip, no comment.
+   *  2. The PR has more commits than the limit: skip, and post one comment
+   *     that says how to ask for a review.
+   *
+   * The caller records the commit as handled, so neither rule runs again for
+   * this PR. An explicit @mention review does not come through here.
+   *
+   * Rule 2 needs `canAskByMention`: where mentions are not dispatched (a repo
+   * without a config file), nobody could ask for the review that the comment
+   * offers, so the PR is reviewed.
+   */
+  private async skipsAutoReview(
+    project: string,
+    slug: string,
+    pr: IPullRequest,
+    canAskByMention: boolean,
+  ): Promise<boolean> {
+    const mergeReason = findMergePrReason(pr, this.reviewSkip.markers);
+    if (mergeReason) {
+      LogSink.info(`PR #${pr.id}: no auto-review, it is a merge PR (${mergeReason})`, TraceTags.POLLER);
+      return true;
+    }
+
+    const { maxCommits } = this.reviewSkip;
+    if (!canAskByMention || maxCommits <= 0) return false;
+    let commitCount: number;
     try {
-      await this.reviewer.reviewPr(
+      this.git.cloneOrFetch(project, slug);
+      commitCount = this.git.countCommits(project, slug, pr.targetBranch, pr.sourceBranch);
+    } catch (err) {
+      // Not a reason to skip: the review runs, and reports the git problem itself if it persists.
+      LogSink.warn(`PR #${pr.id}: could not count the commits, reviewing: ${err}`, TraceTags.POLLER);
+      return false;
+    }
+    // Written this way so that an unreadable count (NaN) also leads to a review.
+    if (!(commitCount > maxCommits)) return false;
+
+    LogSink.info(`PR #${pr.id}: no auto-review, ${commitCount} commits (limit ${maxCommits})`, TraceTags.POLLER);
+    const comments = await this.provider.getComments(project, slug, pr.id);
+    // A mention review of this commit is already on the PR (a mention before the first poll, or on a draft).
+    if (hasBotReviewForCommit(comments, this.botUsername, pr.sourceCommit)) return true;
+    const alreadyPosted = comments.some(
+      (c) => isBotComment(c.authorUsername, this.botUsername) && c.text.includes(REVIEW_SKIPPED_MARKER),
+    );
+    if (!alreadyPosted) {
+      const commentId = await this.provider.postGeneralComment(
         project,
         slug,
         pr.id,
-        pr.targetBranch,
-        pr.sourceBranch,
-        carrotConf.dockerImage,
-        carrotConf.rulesFiles,
-        carrotConf.generateFixPrompts,
-        latestCommit,
-        true, // auto-review: skip if a bot review for this commit is already on the PR
-        isFinalAttempt,
+        buildReviewSkippedComment(commitCount, maxCommits),
       );
-    } catch (err) {
-      // Record the failed attempt so the retry loop is bounded. Add the
-      // mentions already dispatched this cycle to the processed IDs and move
-      // the watermark only up to the activities that were scanned for them;
-      // leave lastReviewedCommit empty so the next cycle retries (until cap).
-      const { newProcessedIds, maxActivityId } = dispatchedMentions;
-      this.state.setPrState(repoKey, String(pr.id), {
-        lastReviewedCommit: '',
-        lastCheckedAt: new Date().toISOString(),
-        lastActivityId: Math.max(prState?.lastActivityId ?? 0, maxActivityId),
-        processedMentionIds:
-          newProcessedIds.length > 0
-            ? mergeProcessedIds(prState?.processedMentionIds ?? [], newProcessedIds)
-            : prState?.processedMentionIds,
-        reviewFailures: reviewFailures + 1,
-      });
-      // Flush immediately: the failure count must survive a restart, or a
-      // killed-and-restarted daemon would reset the retry budget and
-      // re-review (re-comment) the PR from scratch every launch.
-      this.state.save();
-      if (isFinalAttempt) {
-        LogSink.warn(
-          `PR #${pr.id}: auto-review failed ${reviewFailures + 1} time(s), giving up (mention @${this.botUsername} to retry)`,
-          TraceTags.POLLER,
-        );
-      }
-      throw err;
+      // The providers return null for a failed post. Without the comment, the skip would be silent and final.
+      if (commentId === null) throw new Error('could not post the "not reviewed" comment');
     }
+    return true;
   }
 
   private async dispatchMention(
@@ -533,6 +597,76 @@ export class PollerService {
       lastCheckedAt: new Date().toISOString(),
       lastActivityId: maxActivityId,
       processedMentionIds: allProcessed.length > 0 ? allProcessed : undefined,
+    });
+  }
+
+  /**
+   * Apply `patch` to the stored state of the PR and write the state file at
+   * once, so that the change is still there when the process dies right after.
+   */
+  private persistPrState(
+    repoKey: string,
+    prId: number,
+    patch: (current: IPrState | undefined) => Partial<IPrState>,
+  ): void {
+    const current = this.state.getPrState(repoKey, String(prId));
+    this.state.setPrState(repoKey, String(prId), {
+      lastReviewedCommit: '',
+      lastActivityId: 0,
+      ...current,
+      ...patch(current),
+      lastCheckedAt: new Date().toISOString(),
+    });
+    this.state.save();
+  }
+
+  /**
+   * Count and save one start of `mention` before its work starts. Returns false
+   * when the mention already used its {@link MAX_MENTION_ATTEMPTS}: then it is
+   * marked as processed, and the user gets one reply instead of a new run.
+   */
+  private async startMentionAttempt(project: string, slug: string, mention: IMentionCommand): Promise<boolean> {
+    const { commentId, repoKey, prId } = mention;
+    if (!commentId) return true;
+
+    const attempts = this.state.getPrState(repoKey, String(prId))?.mentionAttempts?.[commentId] ?? 0;
+    if (attempts < MAX_MENTION_ATTEMPTS) {
+      this.persistPrState(repoKey, prId, (current) => ({
+        mentionAttempts: { ...current?.mentionAttempts, [commentId]: attempts + 1 },
+      }));
+      return true;
+    }
+
+    LogSink.warn(
+      `PR #${prId}: mention ${commentId} did not finish in ${attempts} attempt(s), the process stopped during the work; giving up`,
+      TraceTags.POLLER,
+    );
+    // Before the reply: a failed reply must not bring the mention back.
+    this.finishMention(mention);
+    try {
+      await this.provider.replyToComment(
+        project,
+        slug,
+        prId,
+        commentId,
+        `❌ Failed: I stopped ${attempts} times while I worked on this request, so I do not try it again. Mention me again to retry.`,
+      );
+    } catch (err) {
+      LogSink.warn(`PR #${prId}: could not reply to mention ${commentId}: ${err}`, TraceTags.POLLER);
+    }
+    return false;
+  }
+
+  /** Mark the mention as processed and remove its attempt count, and save both at once. */
+  private finishMention({ commentId, repoKey, prId }: IMentionCommand): void {
+    if (!commentId) return;
+    this.persistPrState(repoKey, prId, (current) => {
+      const mentionAttempts = { ...current?.mentionAttempts };
+      delete mentionAttempts[commentId];
+      return {
+        processedMentionIds: mergeProcessedIds(current?.processedMentionIds ?? [], [commentId]),
+        mentionAttempts: Object.keys(mentionAttempts).length > 0 ? mentionAttempts : undefined,
+      };
     });
   }
 
@@ -690,11 +824,12 @@ export class PollerService {
     if (!hashMatch) {
       // No hash specified — find the last bot commit on this branch
       try {
-        const lastBotCommit = execFileSync(
-          'git',
-          ['log', '--oneline', `--author=${this.botUsername}`, '-1', '--format=%H'],
-          { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' },
-        ).trim();
+        const lastBotCommit = this.git
+          .execGit(['log', '--oneline', `--author=${this.botUsername}`, '-1', '--format=%H'], {
+            cwd: repoDir,
+            stdio: 'pipe',
+          })
+          .trim();
 
         if (!lastBotCommit) {
           await this.provider.postGeneralComment(
@@ -730,10 +865,11 @@ export class PollerService {
     commitHash: string,
   ): Promise<string> {
     try {
-      execFileSync('git', ['revert', '--no-edit', commitHash], { cwd: repoDir, stdio: 'pipe' });
+      this.git.execGit(['revert', '--no-edit', commitHash], { cwd: repoDir, stdio: 'pipe' });
     } catch (err) {
-      const output = ((err as { stderr?: string }).stderr ?? '').slice(0, 500);
-      execFileSync('git', ['revert', '--abort'], { cwd: repoDir, stdio: 'pipe' });
+      // execGit puts the git error text (with the token redacted) into the message.
+      const output = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+      this.git.execGit(['revert', '--abort'], { cwd: repoDir, stdio: 'pipe' });
       await this.provider.postGeneralComment(
         project,
         slug,
@@ -746,7 +882,7 @@ export class PollerService {
     // Create a carrot/ branch for the revert (don't push directly)
     const ts = branchTimestamp();
     const revertBranch = `carrot/revert-${prId}-${ts}`;
-    execFileSync('git', ['checkout', '-b', revertBranch], { cwd: repoDir, stdio: 'pipe' });
+    this.git.execGit(['checkout', '-b', revertBranch], { cwd: repoDir, stdio: 'pipe' });
     this.git.execGit(['push', 'origin', revertBranch], { cwd: repoDir, stdio: 'pipe', timeout: 120000 });
 
     const revertPrId = await this.provider.createFixPr(

@@ -13,10 +13,9 @@
     "incremental": true,
     "noImplicitAny": true,
     "strict": true,
-    "baseUrl": "./src",
     "resolveJsonModule": true,
-    "paths": {},
-    "lib": ["ES2020.String"]
+    "lib": ["ES2020.String"],
+    "types": ["node"]
   },
   "exclude": ["node_modules"],
   "include": ["src/**/*.ts", "config/**/*.json"]

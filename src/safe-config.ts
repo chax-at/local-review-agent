@@ -1,4 +1,4 @@
-import * as config from 'config';
+import config from 'config';
 import type * as defaultConfig from '../config/default.json';
 
 export type DefaultConfig = typeof defaultConfig;
@@ -12,8 +12,9 @@ export type SafeConfig = {
 export default config as SafeConfig;
 
 type ConcatKeys<T, Prefix extends string = ''> = ValueOf<{
-  [Key in keyof T &
-    string]: `${Prefix}${T[Key] extends { [K: string]: unknown } ? ConcatKeys<T[Key], `${Key}.`> | Key : Key}`;
+  [
+    Key in keyof T & string
+  ]: `${Prefix}${T[Key] extends { [K: string]: unknown } ? ConcatKeys<T[Key], `${Key}.`> | Key : Key}`;
 }>;
 
 type DefaultConfigValues = ConcatKeys<DefaultConfig>;

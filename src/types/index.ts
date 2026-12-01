@@ -33,11 +33,19 @@ export interface IPrState {
   /** Comment IDs already processed for @mentions (prevents reprocessing on restart) */
   processedMentionIds?: number[];
   /**
-   * Consecutive auto-review failures for this PR. Once it reaches the poller's
-   * retry cap, auto-review stops retrying (each retry costs a full review's
-   * LLM spend) — an explicit @mention review still works.
+   * Consecutive auto-review attempts that did not finish for this PR. The poller
+   * counts an attempt when it starts, so a process that dies during the review
+   * also counts. Once it reaches the poller's retry cap, auto-review stops
+   * retrying (each retry costs a full review's LLM spend) — an explicit
+   * @mention review still works.
    */
   reviewFailures?: number;
+  /**
+   * Started attempts of mentions that are not processed yet, by comment ID. The
+   * poller counts an attempt when the work starts, so an entry that is still here
+   * after a restart means that the process died during that mention.
+   */
+  mentionAttempts?: Record<number, number>;
 }
 
 /** Per-ticket record of the Jira ticket implementation flow (see TicketService). */

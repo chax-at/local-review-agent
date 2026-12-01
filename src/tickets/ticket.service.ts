@@ -12,6 +12,7 @@ import type { FailureExplainer } from '../reviewer/failure-explainer';
 import type { ITicketState, IModelUsage } from '../types';
 import { CARROT_CONFIG_DEFAULTS } from '../config/carrot-config.types';
 import { runFixValidationLoop, runLintAndFixErrors, type IFixLoopDeps } from '../reviewer/fix-loop';
+import { IGNORE_SUBMODULES_ARG } from '../reviewer/git.service';
 import type { IPiTokenUsage } from '../reviewer/pi.service';
 import { buildRepoMap, projectKeyOf, RepoPicker, type ITicketRepo, type TicketRepoMap } from './ticket-repo-map';
 import { decideTicketMode, findNewMention, newestCommentId, type TicketMode } from './ticket-mode';
@@ -309,7 +310,9 @@ export class TicketService {
       runLintAndFixErrors(loopDeps, repoDir, '', usage, dockerImage);
 
       // 5a. Nothing changed → failed run, nothing to push.
-      const status = this.deps.git.execGit(['status', '--porcelain'], { cwd: repoDir, stdio: 'pipe' }).trim();
+      const status = this.deps.git
+        .execGit(['status', '--porcelain', IGNORE_SUBMODULES_ARG], { cwd: repoDir, stdio: 'pipe' })
+        .trim();
       if (!status) {
         await this.recordFailure(issue, repo, state, watermark, 'No changes were needed.', usage);
         return;

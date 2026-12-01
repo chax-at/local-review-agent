@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
-import { context, propagation, SpanStatusCode, trace } from '@opentelemetry/api';
-import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { InMemorySpanExporter, TracerProvider, SimpleSpanProcessor } from '@opentelemetry/sdk-trace';
 
 // Mock fs so pollCycle's temp-dir cleanup doesn't touch the real filesystem
 vi.mock('fs', () => ({
@@ -46,7 +47,8 @@ const runOneCycle = (poller: PollerService): Promise<void> =>
 
 describe('poll cycle halt on an auth error', () => {
   beforeAll(() => {
-    new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }).register();
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager());
+    trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] }));
   });
 
   afterEach(() => {
@@ -59,7 +61,6 @@ describe('poll cycle halt on an auth error', () => {
   afterAll(() => {
     trace.disable();
     context.disable();
-    propagation.disable();
   });
 
   it('exports the telemetry after the failed poll cycle span has ended, then exits', async () => {

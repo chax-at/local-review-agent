@@ -4,6 +4,7 @@ import { chatWithFallback, type LlmClient, type ILlmResponse } from './llm-clien
 import { mapWithConcurrency } from './concurrency';
 import type { IAuthoredFinding, IModelUsage } from '../types';
 import { InfoActionsSchema, infoActionsJsonSchema, parseWithSchema } from './llm-schemas';
+import { UNTRUSTED_CONTENT_RULE } from './personas';
 
 export interface ISearchHit {
   file: string;
@@ -203,6 +204,7 @@ export class InfoGatherer {
 
     const systemPrompt = [
       `You are gathering additional context to help code-review validators judge findings on \`${filePath}\`.`,
+      UNTRUSTED_CONTENT_RULE,
       hasRequests
         ? 'Validators have already done a first vote and have asked for SPECIFIC extra context (listed below). Treat those requests as the primary signal and translate them into concrete actions.'
         : 'Given the findings on this file and the already-loaded context, propose up to 10 actions to fetch information that would let a validator confirm whether each finding is a real defect.',

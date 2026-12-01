@@ -4,6 +4,7 @@ import * as path from 'path';
 import LogSink from '@chax-at/log-sink';
 import { TraceTags } from '../log/tags';
 import { BOT_TEMP_DIR } from '../constants';
+import { hardenedGitEnv } from './git.service';
 
 export interface IScanFinding {
   tool: 'semgrep' | 'gitleaks';
@@ -256,6 +257,7 @@ export class SecurityScanner {
         cwd: repoDir,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'pipe'],
+        env: hardenedGitEnv(),
       }).trim();
       if (mergeBase) return mergeBase;
     } catch (err) {
@@ -279,6 +281,8 @@ export class SecurityScanner {
         timeout: SCAN_TIMEOUT_MS,
         maxBuffer: MAX_SCAN_OUTPUT_BYTES,
         stdio: ['ignore', 'pipe', 'pipe'],
+        // Semgrep runs git in the clone (`--baseline-commit` checks out the baseline).
+        env: hardenedGitEnv(),
       });
       return { findings: parseSemgrepOutput(output), ok: true };
     } catch (err) {
@@ -315,6 +319,8 @@ export class SecurityScanner {
             timeout: SCAN_TIMEOUT_MS,
             maxBuffer: MAX_SCAN_OUTPUT_BYTES,
             stdio: ['ignore', 'pipe', 'pipe'],
+            // gitleaks runs `git log` in the clone.
+            env: hardenedGitEnv(),
           },
         );
       } catch (err) {

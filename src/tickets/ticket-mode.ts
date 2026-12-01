@@ -3,9 +3,7 @@ import type { IJiraIssueForRun } from '../jira/jira.service';
 import type { ITicketState } from '../types';
 
 export type TicketMode =
-  | { kind: 'continue'; mention: IJiraRawComment }
-  | { kind: 'fresh' }
-  | { kind: 'skip'; reason: string };
+  { kind: 'continue'; mention: IJiraRawComment } | { kind: 'fresh' } | { kind: 'skip'; reason: string };
 
 export function newestCommentId(comments: IJiraRawComment[]): number {
   return comments.reduce((max, c) => Math.max(max, c.id), 0);

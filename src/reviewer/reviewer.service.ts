@@ -1,4 +1,3 @@
-import { execFileSync } from 'child_process';
 import LogSink from '@chax-at/log-sink';
 import { TraceTags } from '../log/tags';
 import type { IGitProvider } from '../provider/provider';
@@ -351,7 +350,7 @@ export class ReviewerService {
       searchSymbol: async (query: string): Promise<ISearchHit[]> => {
         if (!query.trim()) return [];
         try {
-          const output = execFileSync('git', ['grep', '-n', '-I', '--max-count=5', '--', query], {
+          const output = this.git.execGit(['grep', '-n', '-I', '--max-count=5', '--', query], {
             cwd: repoDir,
             encoding: 'utf-8',
             maxBuffer: 2 * 1024 * 1024,

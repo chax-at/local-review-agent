@@ -47,6 +47,12 @@ describe('MentionRouter', () => {
     expect(result.message).toBe('add null check');
   });
 
+  it('tells the router that only the mention is the request', async () => {
+    const llm = mockLlm('Main', '{"tool":"ignore","message":"","reasoning":"noise"}');
+    await new MentionRouter([llm]).route('## Mention\nthanks');
+    expect((llm.chat as any).mock.calls[0][0]).toContain('Only the mention');
+  });
+
   it('falls back to second LLM when first fails', async () => {
     const bad = failingLlm('Main');
     const good = mockLlm('V1', '{"tool":"explain","message":"let me explain","reasoning":"question"}');

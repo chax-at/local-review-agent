@@ -5,11 +5,11 @@ import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { UndiciInstrumentation } from '@opentelemetry/instrumentation-undici';
-import { resourceFromAttributes } from '@opentelemetry/resources';
+import { envDetector, hostDetector, processDetector, resourceFromAttributes } from '@opentelemetry/resources';
 import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
 import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { NodeSDK } from '@opentelemetry/sdk-node';
-import { AlwaysOnSampler, BatchSpanProcessor } from '@opentelemetry/sdk-trace-node';
+import { AlwaysOnSampler, BatchSpanProcessor } from '@opentelemetry/sdk-trace';
 import * as OpenTelemetryAttribute from '@opentelemetry/semantic-conventions';
 import config from '../safe-config';
 import { TailSamplingSpanProcessor } from './tail-sampling-span-processor';
@@ -50,11 +50,13 @@ export function configureInstrumentation(): void {
 
   sdk = new NodeSDK({
     resource,
+    // The default list also adds service.instance.id, which is new at each start and would start new metric series
+    resourceDetectors: [envDetector, processDetector, hostDetector],
     // All HTTP calls (Bitbucket, Forgejo, Jira, LLM APIs) use the global fetch, which is undici
     instrumentations: [new UndiciInstrumentation()],
     spanProcessors: [
       new TailSamplingSpanProcessor(
-        new BatchSpanProcessor(traceExporter),
+        new BatchSpanProcessor({ exporter: traceExporter }),
         config.get('Diagnostics.OpenTelemetry.TraceSampleRatio'),
       ),
     ],

@@ -51,7 +51,7 @@ cp .env.sample .env
 | `MODEL1_REVIEW` | Optional | Set `true` to run the review pass (Docker pi-runner) with this model; the first review-enabled model also handles fix/propose/lint |
 | `MODEL1_ROLES` | Optional | Review personas this model runs, comma-separated (e.g. `security,correctness`). The model runs the review pass **once per role**, each with a role-focused prompt. Allowed: `correctness`, `security`, `readability`, `generic` (all-round), `vegetable-police` (guideline compliance; auto-skipped for repos without guideline files), `ai-generated-code` (hunts bugs typical of LLM-authored code: hallucinated APIs, tests that mirror the implementation instead of checking behavior, confident-looking-but-wrong logic). Default: `generic`. If no review model covers `correctness` or `generic`, the bot starts with a warning (valid for specialized deployments). See [Review personas](#review-personas-roles). |
 | `MODEL1_VALIDATE` | Optional | Set `false` to exclude this model from the validator pool (defaults to `true`). Use for review-only deployments whose endpoint doesn't speak `/chat/completions` — e.g. Azure responses-API codex models — so the bot doesn't try to vote with them and 400. |
-| `MODEL1_PROVIDER` | When `MODEL1_REVIEW=true` | pi-runner provider — must match the model. Supported: `anthropic`, `google` (Gemini), `google-vertex`, `openai`, `azure-openai-responses`, `openrouter`, `xai`, `deepseek`, `mistral`, `groq`. The key is forwarded to pi under that provider's env var (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, …). Defaults to `azure-openai-responses` — a Claude/Gemini model left on that default returns a 404. |
+| `MODEL1_PROVIDER` | When `MODEL1_REVIEW=true` | pi-runner provider — must match the model. Supported: `anthropic`, `google` (Gemini), `google-vertex`, `openai`, `azure`, `openrouter`, `xai`, `deepseek`, `mistral`, `groq`, `meta`. The key is forwarded to pi under that provider's env var (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, …). Defaults to `azure` — a Claude/Gemini model left on that default returns a 404. The old pi name `azure-openai-responses` still works and means `azure`. |
 | `MODEL1_DOCKER_IMAGE` | When `MODEL1_REVIEW=true` | Docker image for the pi-runner container (e.g. `lgr-pi-runner:latest`) |
 | `MODEL1_TIMEOUT_MS` | When `MODEL1_REVIEW=true` | Timeout in milliseconds for the pi-runner container |
 | `MODEL2_*` … `MODEL5_*` | Optional | Same fields for Model 2, 3, 4, and 5 |
@@ -60,6 +60,8 @@ cp .env.sample .env
 | `REVIEW_MAX_INFO_TOKENS` | Optional | Token budget for the info-gatherer's added context (DTOs / symbol matches). Roughly 4 chars per token. Set `0` to disable info-gathering. Default: 8000. |
 | `REVIEW_MAX_EXPLORATION_TOKENS` | Optional | Token budget for the pre-review context exploration pass (agentic loop, ≤ 3 rounds) whose result is attached as `context.md` to every reviewer run. Roughly 4 chars per token. Every reviewer run's input grows by up to this budget, so cost scales with the run count. Set `0` to disable exploration. Default: 50000. |
 | `REVIEW_MAX_VALIDATORS` | Optional | Cap on the number of validators that vote per PR. If more validator-enabled models are configured, a random subset of this size is picked per PR and reused across round 1, round 2, suggestion votes, and fix-prompt drafting. Set `0` for no cap. Default: 2. |
+| `REVIEW_SKIP_MARKERS` | Optional | Comma-separated texts. A PR whose title or description contains one of them (case-insensitive) gets no auto-review and no comment. For merge PRs such as main → release. Default: `main to release merge,master to release merge`. |
+| `REVIEW_MAX_AUTO_REVIEW_COMMITS` | Optional | A PR with more commits than this gets one comment instead of an auto-review; `@carrot review` still starts a review. Set `0` to turn the rule off. Default: 100. |
 | `REVIEW_SECURITY_SCANNERS_ENABLED` | Optional | Set `true` to run Semgrep (SAST) + gitleaks (secrets) against the PR's changes before review, attached as `scanner-findings.md` to security/generic persona runs. Default: `false`. |
 | `REVIEW_JUDGE_MODEL_SLOT` | Optional | Pins one model (`1`-`5`, matching `MODELn_*`) as the round-2 judge for contested findings (see [Multi-model review and validation](#multi-model-review-and-validation)). Must be a `MODELn_VALIDATE=true` model. `0` (default) uses whichever validator lands first in the per-PR random subset. |
 | `REVIEW_ALWAYS_JUDGE` | Optional | Set `true` to send every finding round 1 didn't unanimously reject through the round-2 judge, not just split votes. Default: `false`. |
@@ -80,6 +82,18 @@ When configured, each review resolves the PR's originating Jira ticket — the k
 | `JIRA_PROJECT_KEYS` | Optional | Comma-separated allowlist of project keys (e.g. `ABC,CORE`). Without it any `KEY-123`-shaped string matches, with well-known non-tickets (`ISO-8601`, `SHA-256`, `RFC-…`, `CVE-…`) ignored. Set it if you see false matches. |
 
 For ticket implementation (Flow 4) the token additionally needs write access: add comments, edit the assignee, and (when `jiraDoneTransition` is set) transition issues. On Cloud that is the `write:jira-work` scope; on Server/DC the bot user needs Edit Issues, Assign Issues, Add Comments, and Transition Issues in the project's permission scheme. The bot user is whoever the token belongs to — assigning a ticket to that user is the trigger.
+
+### Private Docker registry (optional)
+
+A repo's `dockerImage` (see [Configuring repositories](#configuring-repositories)) can come from a private registry. Set these variables and the bot runs `docker login` once at startup; the Docker CLI then sends the login with every `docker build` and `docker run`, so the `dind` daemon can pull the image. One registry is supported. A local `npm start` outside Docker logs in with your own Docker config (`~/.docker/config.json`).
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `DOCKER_REGISTRY_HOST` | Optional | Registry host, e.g. `oci.example.com`. Empty disables the login. |
+| `DOCKER_REGISTRY_USERNAME` | With host | User of a pull-only account (or the user name the registry wants for an API key). |
+| `DOCKER_REGISTRY_PASSWORD` | With host | Password or API key. Goes to `docker login` on stdin, never on the command line. |
+
+A partial set (for example a host without a password) logs a warning and skips the login. A failed login logs an error and the bot keeps running; reviews of repos with public images are not affected. The bot does not try the login again: after you fix the credentials or the registry, restart the bot.
 
 ### Bitbucket Cloud (alternative to Server)
 
@@ -114,7 +128,7 @@ To run against a Forgejo instance (for example `https://forgejo.example.com`), u
 | `FORGEJO_TOKEN` | For Forgejo | Access token of the bot user. Scopes: `read:user`, `read:organization`, `write:repository`, `write:issue`. |
 | `FORGEJO_BOT_USERNAME` | For Forgejo | Login of the bot user. carrot recognises its own comments by this login, so use a dedicated bot user, not a person's account. |
 
-The bot polls every non-archived, non-mirror repository it can see: all repos of the orgs it belongs to and repos shared with it. `.carrot.jsonc` in each repo's default branch still gates whether the bot acts on it.
+The bot polls every repository it can see that is not archived, not a mirror, not empty (no commits) and has pull requests turned on: all repos of the orgs it belongs to and repos shared with it. `.carrot.jsonc` in each repo's default branch still gates whether the bot acts on it.
 
 Do not make the bot user a site admin: Forgejo shows admins other users' pending reviews.
 
@@ -173,7 +187,8 @@ The `docker-compose.yml` includes an `init-perms` service that fixes `data/`, `r
 - **Everything stays in the instance directory.** `dind` stores its images in `./docker`, next to `./data`, `./repos` and `./tmp`. Nothing lands under `/var/lib/docker` on the host, and the host user needs no docker group, no packages and no root. `dind` runs `privileged`, which Docker-in-Docker requires; its port is not published.
 - **Same paths in three places.** The `dind` daemon resolves every `-v <path>` of a pi run inside *its* container, so the repo clones and the bot's temp workspaces must have the same absolute path on the host, in the bot container and in the `dind` container. `docker-compose.yml` mounts `${PWD}/repos` and `${PWD}/tmp` into both containers at identical paths and points the bot at them via `WORK_DIR` and `TMPDIR`. Run `docker compose` from the instance directory, because `${PWD}` is that directory.
 - **Per-instance temp root.** The bot scopes its temp dirs by process id. Two instances on one host both run their bot as pid 1, so each instance needs its own `tmp/` — which the `${PWD}/tmp` mount gives it.
-- **Disk.** Budget for the `./docker` directory: the `lgr-pi-runner` image (one per pi release), one derived image per repo `dockerImage`, and the base images they pull. Old pi-runner tags are not pruned automatically.
+- **pi version.** The runner images install the pi version in `PI_VERSION` (`src/reviewer/pi-runner-image.ts`), not the latest release. To update pi, check the release for changed CLI flags, provider IDs and JSON events, run a test review, then change `PI_VERSION`.
+- **Disk.** Budget for the `./docker` directory: the `lgr-pi-runner` image (one per `PI_VERSION`), one derived image per repo `dockerImage` and revision of `tools/pi-runner.Dockerfile`, and the base images they pull. Old pi-runner tags are not pruned automatically.
 
 To run a Cloud bot alongside (or instead of) the Server bot, use `docker-compose.cloud.yml` as an override on top of the base file — it swaps in the cloud entrypoint (`main-cloud.js`):
 
@@ -181,7 +196,7 @@ To run a Cloud bot alongside (or instead of) the Server bot, use `docker-compose
 docker compose -f docker-compose.yml -f docker-compose.cloud.yml up -d
 ```
 
-Production runs this as **three separate deployments** from the same images — a `server` instance, a `cloud` instance and a `forge` instance, each with its own directory (and so its own `data/`/`repos/`), the cloud one adding the override above and the forge one adding `docker-compose.forge.yml`. See `.forgejo/workflows/deploy.yml` for exactly how (it deploys all of them on every push to `main`).
+Production runs this as **two separate deployments** from the same images — a `cloud` instance and a `forge` instance, each with its own directory (and so its own `data/`/`repos/`), the cloud one adding the override above and the forge one adding `docker-compose.forge.yml`. See `.forgejo/workflows/deploy.yml` for exactly how (it deploys both on every push to `main`).
 
 The `forge` instance works the same way with `docker-compose.forge.yml`. Before its first deploy, create `${DEPLOY_PATH}/forge/` on the host with its own `.env` (the `FORGEJO_*`, model and Jira variables) and empty `data/`, `repos/`, `tmp/` and `docker/` directories; otherwise the `forge` deploy leg fails.
 
@@ -379,7 +394,7 @@ The file must be named `.carrot.jsonc` and committed to the repo's default branc
 
 ### Flow 1: Automatic PR review
 
-**Trigger:** New PR seen for the first time (not yet successfully reviewed). On failure the review is retried next cycle, **at most 3 attempts**, then auto-review gives up for that PR (the failure comment stays visible; an explicit `@carrot` mention still triggers a review). After a successful review, subsequent reviews also require an explicit `@carrot` mention.
+**Trigger:** New PR seen for the first time (not yet successfully reviewed). On failure the review is retried next cycle, **at most 3 attempts**, then auto-review gives up for that PR (the failure comment stays visible; an explicit `@carrot` mention still triggers a review). The bot saves each attempt before the review starts, so an attempt also counts when the process dies during the review (for example out of memory). Such an attempt posts no failure comment; the bot log shows a warning when auto-review gives up. After a successful review, subsequent reviews also require an explicit `@carrot` mention.
 
 ```
 PR Poller cycle
@@ -402,6 +417,8 @@ See [End-to-end review workflow](#end-to-end-review-workflow) for the full stage
 **Decision gates:**
 - `.carrot.jsonc` must exist with `prReview: true` **OR** the bot is explicitly listed as the PR's reviewer (a Bitbucket-native signal) — a repo with no `.carrot.jsonc` at all still gets that one PR auto-reviewed with built-in defaults, but never gets mention dispatch (that needs config this repo never supplied)
 - PR must not be a draft
+- PR must not be a merge of the main branch into another branch (e.g. main → release): the source branch is not `main` or `master`, and the title and description contain none of the `REVIEW_SKIP_MARKERS` texts. Such a PR is skipped without a comment
+- PR must not have more than `REVIEW_MAX_AUTO_REVIEW_COMMITS` commits (default 100). Such a PR gets one comment that says a mention (`@carrot review`) starts a review. This gate does not apply in a repo with no `.carrot.jsonc`, because mentions are not handled there
 - PR branch must not start with `carrot/` (bot-created)
 - PR must not have been successfully reviewed before (and fewer than 3 failed auto-review attempts)
 
@@ -428,6 +445,7 @@ The bot acknowledges with a reaction, routes via LLM, then executes. Fix/autofix
 - Top-level comments: checked if `activity.id > lastActivityId`
 - Thread replies: always scanned, deduped by checking for bot-authored child reply
 - State backup: `processedMentionIds` array in PR state prevents reprocessing on restart
+- Bounded restarts: the bot saves each start of a mention (`mentionAttempts`) before the work starts, and saves a finished mention at once. A mention whose work stops the process (for example out of memory, or a deploy) starts at most 2 times (`MAX_MENTION_ATTEMPTS`). Then the bot replies once that it stopped and marks the mention as processed
 
 **Status feedback on the comment:**
 ```
@@ -656,7 +674,7 @@ Remaining caveats:
 `MODELn_API_BASE` is consumed by **two** clients with different needs, so it must point at an **OpenAI-compatible `chat/completions`** endpoint:
 
 - **Validator** (always active): calls `${MODELn_API_BASE}/chat/completions` directly.
-- **Review pass** (`MODELn_REVIEW=true`): runs pi in Docker with `--provider MODELn_PROVIDER`. For `anthropic`/`google`/most providers pi uses its **built-in** base URL and **ignores** `MODELn_API_BASE`; only `azure-openai-responses` reads it (as `AZURE_OPENAI_BASE_URL`).
+- **Review pass** (`MODELn_REVIEW=true`): runs pi in Docker with `--provider MODELn_PROVIDER`. For `anthropic`/`google`/most providers pi uses its **built-in** base URL and **ignores** `MODELn_API_BASE`; only `azure` reads it (as `AZURE_OPENAI_BASE_URL`).
 
 OpenAI-compatible base URLs for common providers (these satisfy the validator, while the review pass routes by `MODELn_PROVIDER`):
 
@@ -665,13 +683,14 @@ OpenAI-compatible base URLs for common providers (these satisfy the validator, w
 | `anthropic` | `https://api.anthropic.com/v1/` | `ANTHROPIC_API_KEY` |
 | `google` (Gemini) | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
 | `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
-| `azure-openai-responses` | `https://<resource>.openai.azure.com/openai/v1` | `AZURE_OPENAI_API_KEY` |
+| `azure` | `https://<resource>.openai.azure.com/openai/v1` | `AZURE_OPENAI_API_KEY` |
 | `openrouter` | *(see provider's docs)* | `OPENROUTER_API_KEY` |
 | `xai` | *(see provider's docs)* | `XAI_API_KEY` |
 | `deepseek` | *(see provider's docs)* | `DEEPSEEK_API_KEY` |
 | `mistral` | *(see provider's docs)* | `MISTRAL_API_KEY` |
 | `groq` | *(see provider's docs)* | `GROQ_API_KEY` |
 | `google-vertex` | *(see provider's docs)* | `GOOGLE_CLOUD_API_KEY` |
+| `meta` | *(see provider's docs)* | `META_API_KEY` |
 
 The single `MODELn_API_KEY` you set serves both paths (forwarded to pi under the provider's key env var automatically). Azure OpenAI also needs `MODELn_AUTH_HEADER=api-key` + `MODELn_MAX_TOKEN_PARAM=max_tokens`. Models that do not support `json_schema` response format can use `MODELn_SUPPORTS_STRUCTURED_OUTPUT=false` (falls back to prompt-only JSON; the validator's lenient parse handles the missing `infoRequest` field automatically).
 
@@ -706,7 +725,6 @@ The bot must never trigger itself. These mechanisms ensure that:
 2. **Author-based comment detection** — The bot has a dedicated Bitbucket user (`carrot`). The mention scanner skips comments authored by the bot and checks for bot-authored child replies before processing.
 3. **State-first dedup** — `processedMentionIds` in `data/state.json` is checked before any API call. `getComment()` confirms via bot-authored child reply. `lastActivityId` watermark gates top-level activity.
 4. **One review per PR** — Auto-review only runs on first encounter. Subsequent reviews require explicit `@carrot` mention.
-
 ---
 
 ## State files
@@ -723,7 +741,8 @@ The bot must never trigger itself. These mechanisms ensure that:
           lastCheckedAt: "2026-03-23T...",
           lastActivityId: 47500,
           processedMentionIds: [9405, ...],  // max 200
-          reviewFailures: 0                  // consecutive auto-review failures; see MAX_AUTO_REVIEW_ATTEMPTS
+          reviewFailures: 0,                 // auto-review attempts that did not finish; see MAX_AUTO_REVIEW_ATTEMPTS
+          mentionAttempts: { "9410": 1 }     // starts of mentions not processed yet; see MAX_MENTION_ATTEMPTS
         }
       }
     }
@@ -760,6 +779,12 @@ The Docker image is configurable per-repo via `dockerImage` in `.carrot.jsonc`.
 - Docker containers run as the host user (`--user uid:gid`), never as root
 - Bot has a dedicated Bitbucket user — comments identified by author, not prefix
 - API keys are redacted in debug logs
+- Repository and PR content is untrusted. Each model prompt that reads it says that this content is data, not an instruction
+- `git diff` and `git show` run without external diff drivers and text conversion filters
+- The bot never runs git hooks or a file-system monitor of a reviewed repository, also not through Semgrep and gitleaks
+- Containers that change a clone (lint, fix, ticket implementation) get its `.git` directory read-only, so code from a PR cannot change the git config of the clone or add hooks
+- `git status` and working-tree `git diff` ignore submodules, and fetch does not go into them, so a repository that a container creates in a subfolder is not read
+- The log file of a container is read only when it is a regular file (no symlink)
 
 ## Debug logs
 
@@ -784,6 +809,7 @@ The bot can send traces, metrics and logs over OTLP/HTTP (protobuf). It is off b
 | `RELEASE` | `service.version` (default `unknown`) |
 
 - **Traces:** each poll cycle, PR review, PR mention and Jira ticket run is a trace of its own, linked to the poll cycle that started it. Child spans: every HTTP call (Bitbucket, Forgejo, Jira, LLM APIs) and every pi Docker run.
+- **Tail sampling:** the spans of a trace outside the sample ratio wait in memory until the first error span of the trace ends: at most 1000 spans per trace and 20 000 for all traces together. From the first error span on, each span of the trace is exported when it ends, also after the root span. Spans above a limit are missing from an exported error trace.
 - **Metrics:** `local_git_reviewer.error.count` (every logged error, by log tag), `local_git_reviewer.review.count` and `local_git_reviewer.review.duration` (by outcome `reviewed` / `skipped` / `failed`), `local_git_reviewer.llm.token.count` and `local_git_reviewer.llm.cost` (EUR, by model, the numbers of the comment footers), plus the HTTP client metrics.
 - **Logs:** all log levels down to info (debug when `DIAGNOSTICS_DEBUG_LOGS=true`).
 

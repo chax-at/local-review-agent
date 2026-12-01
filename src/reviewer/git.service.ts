@@ -28,6 +28,39 @@ export function buildGitEnv(gitConfig: IGitConfig): NodeJS.ProcessEnv {
   };
 }
 
+/**
+ * Environment for every process that runs git in a clone: git itself, and the tools that call git (Semgrep,
+ * gitleaks). The config comes through the environment, so it overrides the config of the repository.
+ *
+ * The bot never runs a command that a repository names:
+ *  - no hooks (`core.hooksPath`): hook files and the hook path come from the reviewed repository, e.g. husky
+ *    sets the path during `npm ci`;
+ *  - no file-system monitor (`core.fsmonitor`): a command that git runs on `status`, `diff` and `add`;
+ *  - no fetch into submodules (`fetch.recurseSubmodules`): see `IGNORE_SUBMODULES_ARG`.
+ */
+export function hardenedGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    GIT_CONFIG_COUNT: '3',
+    GIT_CONFIG_KEY_0: 'core.fsmonitor',
+    GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_KEY_1: 'core.hooksPath',
+    GIT_CONFIG_VALUE_1: '/dev/null',
+    GIT_CONFIG_KEY_2: 'fetch.recurseSubmodules',
+    GIT_CONFIG_VALUE_2: 'false',
+  };
+}
+
+/** For `diff` and `show`: never run an external diff driver or a text conversion filter on repository content. */
+export const NO_EXTERNAL_DIFF_ARGS = ['--no-ext-diff', '--no-textconv'];
+
+/**
+ * For `status` and a working-tree `diff`. A PR can carry a submodule entry, and a container can then create a
+ * repository in that folder. Without this argument git runs a git process in that repository, which reads its
+ * config (for example a filter command). The read-only `.git` mount protects only the `.git` of the clone itself.
+ */
+export const IGNORE_SUBMODULES_ARG = '--ignore-submodules=all';
+
 export class GitService {
   private readonly workDir: string;
   private readonly gitConfig: IGitConfig;
@@ -68,17 +101,17 @@ export class GitService {
     return this.redact(text);
   }
 
-  /** Wrap execFileSync errors to redact credentials and inject Bearer auth env. */
+  /** Wrap execFileSync errors to redact credentials, and inject the Bearer auth env and the hardened git config. */
   public execGit(args: string[], opts: Parameters<typeof execFileSync>[2]): string {
     const baseOpts = opts ?? {};
     const callerEnv = (baseOpts as { env?: NodeJS.ProcessEnv }).env;
     const merged = {
       ...baseOpts,
-      env: {
+      env: hardenedGitEnv({
         ...process.env,
         ...buildGitEnv(this.gitConfig),
         ...(callerEnv ?? {}),
-      },
+      }),
     };
     try {
       return execFileSync('git', args, merged)?.toString() ?? '';
@@ -134,16 +167,28 @@ export class GitService {
   public getDiff(project: string, slug: string, targetBranch: string, sourceBranch: string): string {
     const repoDir = this.getRepoDir(project, slug);
     LogSink.debug(`Diff: origin/${targetBranch}...origin/${sourceBranch} in ${repoDir}`, TraceTags.GIT);
-    return this.execGit(['diff', `origin/${targetBranch}...origin/${sourceBranch}`], {
+    return this.execGit(['diff', ...NO_EXTERNAL_DIFF_ARGS, `origin/${targetBranch}...origin/${sourceBranch}`], {
       cwd: repoDir,
       maxBuffer: 50 * 1024 * 1024,
     });
   }
 
+  /** Number of commits that `sourceBranch` has and `targetBranch` does not: the commits a PR brings in. */
+  public countCommits(project: string, slug: string, targetBranch: string, sourceBranch: string): number {
+    const output = this.execGit(['rev-list', '--count', `origin/${targetBranch}..origin/${sourceBranch}`], {
+      cwd: this.getRepoDir(project, slug),
+      stdio: 'pipe',
+    });
+    return Number.parseInt(output.trim(), 10);
+  }
+
   public getFileFromBranch(project: string, slug: string, branch: string, filePath: string): string | null {
     const repoDir = this.getRepoDir(project, slug);
     try {
-      const output = this.execGit(['show', `origin/${branch}:${filePath}`], { cwd: repoDir, stdio: 'pipe' });
+      const output = this.execGit(['show', ...NO_EXTERNAL_DIFF_ARGS, `origin/${branch}:${filePath}`], {
+        cwd: repoDir,
+        stdio: 'pipe',
+      });
       LogSink.debug(`Read ${filePath} from origin/${branch} (${output.length} bytes)`, TraceTags.GIT);
       return output;
     } catch {
@@ -172,7 +217,7 @@ export class GitService {
         .trim()
         .split('\n');
       if (!head || head !== remoteHead) return false;
-      const status = this.execGit(['status', '--porcelain'], { cwd: repoDir, stdio: 'pipe' });
+      const status = this.execGit(['status', '--porcelain', IGNORE_SUBMODULES_ARG], { cwd: repoDir, stdio: 'pipe' });
       return !status.trim();
     } catch {
       // Detached HEAD, missing remote ref, etc. — fall back to the full reset.
@@ -219,7 +264,7 @@ export class GitService {
       this.execGit(['push'], { cwd: repoDir, stdio: 'pipe' });
     } catch {
       LogSink.warn('Push failed, trying pull --rebase...', TraceTags.GIT);
-      this.execGit(['pull', '--rebase'], { cwd: repoDir, stdio: 'pipe' });
+      this.execGit(['pull', '--rebase', '--no-recurse-submodules'], { cwd: repoDir, stdio: 'pipe' });
       this.execGit(['push'], { cwd: repoDir, stdio: 'pipe' });
     }
 

@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
+import * as fs from 'fs';
 import * as path from 'path';
 import LogSink from '@chax-at/log-sink';
 import { TraceTags } from '../log/tags';
@@ -9,9 +10,16 @@ const DERIVED_IMAGE_NAME = 'lgr-pi-runner-derived';
 const DEFAULT_BASE_IMAGE = 'node:lts-slim';
 const DOCKERFILE_PATH = path.join('tools', 'pi-runner.Dockerfile');
 const DOCKERFILE_CONTEXT = 'tools';
-const PI_PACKAGE = '@mariozechner/pi-coding-agent';
-
-let cachedPiVersion: string | null = null;
+/**
+ * pi version (package @earendil-works/pi-coding-agent, installed by
+ * tools/pi-runner.Dockerfile) of every runner image. Pinned, not the latest
+ * release: a new pi can change the CLI (1.x renamed the Azure provider ID), so
+ * an update needs a test run first. Newer releases:
+ * `npm view @earendil-works/pi-coding-agent version`. The default image tag has
+ * no Dockerfile hash, so a Dockerfile change reaches that image only with the
+ * next change of this version.
+ */
+export const PI_VERSION = '1.7.0';
 
 export interface IBuildPiRunnerImageArgsOptions {
   /** Base image to derive from. Defaults to node:lts-slim (the standard runner). */
@@ -22,7 +30,7 @@ export interface IBuildPiRunnerImageArgsOptions {
 
 /**
  * Build the docker-build argv (excluding the `docker` binary itself) for the
- * pi-runner image at a given resolved pi version.
+ * pi-runner image for a given pi version.
  *
  * Without options: builds the default `lgr-pi-runner:<version>` (and `:latest`)
  * image FROM node:lts-slim.
@@ -63,35 +71,15 @@ export function buildPiRunnerImageArgs(version: string, options?: IBuildPiRunner
 }
 
 /**
- * Deterministic local tag for a derived runner image: hash(base) + pi version.
- * The version suffix invalidates the cache when pi releases a new version.
+ * Deterministic local tag for a derived runner image: hash(base + Dockerfile) + pi version.
+ * The version suffix invalidates the cache when PI_VERSION changes, the
+ * Dockerfile in the hash when the build recipe changes.
  *
  * Pure — does not touch Docker.
  */
-export function derivedTagForBase(baseImage: string, piVersion: string): string {
-  const hash = createHash('sha256').update(baseImage).digest('hex').slice(0, 12);
+export function derivedTagForBase(baseImage: string, piVersion: string, dockerfile: string): string {
+  const hash = createHash('sha256').update(baseImage).update('\0').update(dockerfile).digest('hex').slice(0, 12);
   return `${DERIVED_IMAGE_NAME}:${hash}-${piVersion}`;
-}
-
-function resolvePiVersion(): string {
-  if (cachedPiVersion) return cachedPiVersion;
-  let version: string;
-  try {
-    const out = execFileSync('npm', ['view', PI_PACKAGE, 'version'], { encoding: 'utf-8' });
-    version = out.trim();
-    if (!/^\d+\.\d+\.\d+/.test(version)) {
-      throw new Error(`Unexpected version output from npm: ${JSON.stringify(out)}`);
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Failed to resolve ${PI_PACKAGE} version via 'npm view'.\n` +
-        `Run manually:\n  npm view ${PI_PACKAGE} version\n` +
-        `Error: ${msg}`,
-    );
-  }
-  cachedPiVersion = version;
-  return version;
 }
 
 function imageExists(tag: string): boolean {
@@ -106,30 +94,31 @@ function imageExists(tag: string): boolean {
 }
 
 /**
- * Resolve the latest `@mariozechner/pi-coding-agent` version via npm and
- * ensure a `lgr-pi-runner:<version>` (and `:latest`) Docker image is built.
+ * Ensure a `lgr-pi-runner:<PI_VERSION>` (and `:latest`) Docker image is built.
  *
- * Reuses the existing image when the resolved version matches a previously-
- * built tag. Throws (causing the caller to fail-fast) when:
- *  - npm cannot be reached or returns a malformed version,
+ * Reuses the existing image when a tag for {@link PI_VERSION} exists. The tag
+ * has no Dockerfile hash (unlike the derived tag), so a Dockerfile change
+ * reaches this image only with the next PI_VERSION change. Throws (causing the
+ * caller to fail-fast) when:
  *  - docker is not available or `docker images` fails,
  *  - the docker build fails.
  *
  * Synchronous: the bot must not start the poller until the image is ready.
  */
 export function ensurePiRunnerImage(): void {
-  const version = resolvePiVersion();
-
-  const versionedTag = `${IMAGE_NAME}:${version}`;
+  const versionedTag = `${IMAGE_NAME}:${PI_VERSION}`;
   const latestTag = `${IMAGE_NAME}:latest`;
 
   if (imageExists(versionedTag)) {
+    // The default runner runs as :latest, which can point to another version
+    // (e.g. after PI_VERSION went back), so move it to the pinned one.
+    execFileSync('docker', ['tag', versionedTag, latestTag]);
     LogSink.info(`Reusing ${versionedTag}`, TraceTags.DEBUG);
     return;
   }
 
   LogSink.info(`Building ${versionedTag}...`, TraceTags.DEBUG);
-  const args = buildPiRunnerImageArgs(version);
+  const args = buildPiRunnerImageArgs(PI_VERSION);
   try {
     execFileSync('docker', args, { stdio: 'inherit' });
   } catch (err) {
@@ -155,15 +144,14 @@ export function ensurePiRunnerForBase(baseImage: string): string {
     return `${IMAGE_NAME}:latest`;
   }
 
-  const version = resolvePiVersion();
-  const tag = derivedTagForBase(baseImage, version);
+  const tag = derivedTagForBase(baseImage, PI_VERSION, fs.readFileSync(DOCKERFILE_PATH, 'utf-8'));
 
   if (imageExists(tag)) {
     return tag;
   }
 
   LogSink.info(`Building ${tag} from ${baseImage}...`, TraceTags.DEBUG);
-  const args = buildPiRunnerImageArgs(version, { baseImage, tag });
+  const args = buildPiRunnerImageArgs(PI_VERSION, { baseImage, tag });
   try {
     execFileSync('docker', args, { stdio: 'inherit' });
   } catch (err) {

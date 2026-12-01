@@ -4,6 +4,7 @@ import { chatWithFallback, type LlmClient, type ILlmResponse } from './llm-clien
 import type { IModelUsage } from '../types';
 import { InfoActionsSchema, infoActionsJsonSchema, parseWithSchema } from './llm-schemas';
 import { CHARS_PER_TOKEN, MAX_BLOCK_CHARS, executeInfoAction, type IInfoTool } from './info-gatherer';
+import { UNTRUSTED_CONTENT_RULE } from './personas';
 
 export interface IExplorationResult {
   /** Markdown blob to attach as context.md to every reviewer run. Empty if nothing was gathered. */
@@ -21,6 +22,7 @@ const MAX_DIFF_CHARS = 16000;
 const SYSTEM_PROMPT = [
   'You are exploring a repository to gather context that helps code reviewers judge a PR diff.',
   'The reviewers see ONLY the diff plus what you gather here — they cannot open files themselves.',
+  UNTRUSTED_CONTENT_RULE,
   '',
   `Propose up to ${MAX_ACTIONS_PER_ROUND} actions (return JSON: { "actions": [{ "type": ..., "target": ... }, ...] }):`,
   '- { "type": "file",   "target": "<repo-relative path>" } — load a whole file',

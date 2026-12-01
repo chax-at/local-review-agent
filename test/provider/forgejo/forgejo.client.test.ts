@@ -88,6 +88,22 @@ describe('ForgejoProvider — discovery', () => {
     expect(await provider.listRepos('chax')).toEqual([{ slug: 'api', projectKey: 'chax' }]);
   });
 
+  it('skips empty repos and repos with pull requests turned off', async () => {
+    mockFetch.mockResolvedValueOnce(
+      okJson(
+        [
+          repo('chax', 'api'),
+          { ...repo('chax', 'blank'), empty: true },
+          { ...repo('chax', 'no-prs'), has_pull_requests: false },
+          { ...repo('fresh', 'fresh'), empty: true },
+        ],
+        { 'x-total-count': '4' },
+      ),
+    );
+    expect(await provider.listProjects()).toEqual([{ key: 'chax', name: 'chax' }]);
+    expect(await provider.listRepos('chax')).toEqual([{ slug: 'api', projectKey: 'chax' }]);
+  });
+
   it('listRepos filters the cached repo list by owner without another HTTP call', async () => {
     mockFetch.mockResolvedValueOnce(okJson([repo('chax', 'api'), repo('alice', 'tool')], { 'x-total-count': '2' }));
     await provider.listProjects();
@@ -122,6 +138,40 @@ describe('ForgejoProvider — discovery', () => {
     await expect(provider.listProjects()).rejects.toBeInstanceOf(GitProviderAuthError);
     mockFetch.mockResolvedValueOnce(failed(403));
     await expect(provider.listProjects()).rejects.toBeInstanceOf(GitProviderAuthError);
+  });
+
+  it('puts the URL and the Forgejo message into the auth error', async () => {
+    const body = JSON.stringify({
+      message: 'token does not have at least one of required scope(s): [read:issue]',
+      url: 'https://forge.example.com/api/swagger',
+    });
+    mockFetch.mockResolvedValueOnce(failed(403, body));
+    await expect(provider.listProjects()).rejects.toThrow(
+      `Forgejo auth failed (403) for ${API}/user/repos?page=1&limit=50: ` +
+        'token does not have at least one of required scope(s): [read:issue]. Check FORGEJO_TOKEN.',
+    );
+  });
+
+  it('puts a short non-JSON body into the API error', async () => {
+    mockFetch.mockResolvedValueOnce(failed(404, `<html>\n  ${'x'.repeat(300)}`));
+    const err = await provider.listProjects().catch((e: Error) => e);
+    expect(err.message).toBe(
+      `Forgejo API error: 404 for ${API}/user/repos?page=1&limit=50: <html> ${'x'.repeat(193)}…`,
+    );
+  });
+
+  it('puts the raw JSON body into the API error when it has no string message', async () => {
+    mockFetch.mockResolvedValueOnce(failed(422, '{"errors":["x"]}'));
+    await expect(provider.listProjects()).rejects.toThrow(
+      `Forgejo API error: 422 for ${API}/user/repos?page=1&limit=50: {"errors":["x"]}`,
+    );
+  });
+
+  it('keeps the auth error when the body cannot be read', async () => {
+    mockFetch.mockResolvedValueOnce({ ...failed(401), text: async () => Promise.reject(new Error('aborted')) });
+    await expect(provider.listProjects()).rejects.toThrow(
+      `Forgejo auth failed (401) for ${API}/user/repos?page=1&limit=50. Check FORGEJO_TOKEN.`,
+    );
   });
 
   it('listBranches returns branch names with paging', async () => {

@@ -5,6 +5,7 @@ import {
   parseRoles,
   isCorrectnessCovered,
   buildReviewPrompt,
+  UNTRUSTED_CONTENT_RULE,
   STANDARDS_REQUIRED_PERSONAS,
   LINTER_TONE,
 } from '../../src/reviewer/personas';
@@ -76,6 +77,12 @@ describe('buildReviewPrompt', () => {
   it('tells every role to write in a neutral linter tone', () => {
     for (const directive of Object.values(PERSONA_DIRECTIVES)) {
       expect(buildReviewPrompt(directive, false)).toContain(LINTER_TONE);
+    }
+  });
+
+  it('tells every role that repository and PR content is data, not an instruction', () => {
+    for (const directive of Object.values(PERSONA_DIRECTIVES)) {
+      expect(buildReviewPrompt(directive, false)).toContain(UNTRUSTED_CONTENT_RULE);
     }
   });
 

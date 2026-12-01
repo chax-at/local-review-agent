@@ -7,6 +7,7 @@ import type { IModelUsage } from '../types';
 import type { IPiTokenUsage } from './pi.service';
 import type { MultiModelValidator } from './multi-model-validator';
 import type { IReviewModel } from './reviewer.service';
+import { hardenedGitEnv, IGNORE_SUBMODULES_ARG, NO_EXTERNAL_DIFF_ARGS } from './git.service';
 
 /** What the fix loop needs from its caller. Shared by the PR fix flow and the ticket flow. */
 export interface IFixLoopDeps {
@@ -51,13 +52,28 @@ export async function runFixValidationLoop(
   const allUsage: IModelUsage[] = [];
   const feedbackHistory: string[] = [];
 
+  const gitOpts = { cwd: repoDir, env: hardenedGitEnv() };
+  const workingTreeDiff = (): string =>
+    execSync(`git diff ${[...NO_EXTERNAL_DIFF_ARGS, IGNORE_SUBMODULES_ARG].join(' ')}`, {
+      ...gitOpts,
+      encoding: 'utf-8',
+      maxBuffer: 10 * 1024 * 1024,
+    });
+  const resetWorkingTree = (): void => {
+    execSync('git checkout -- .', { ...gitOpts, stdio: 'pipe' });
+    execSync('git clean -fd', { ...gitOpts, stdio: 'pipe' });
+  };
+
   for (let round = 1; round <= 3; round++) {
-    const status = execSync('git status --porcelain', { cwd: repoDir, encoding: 'utf-8' }).trim();
+    const status = execSync(`git status --porcelain ${IGNORE_SUBMODULES_ARG}`, {
+      ...gitOpts,
+      encoding: 'utf-8',
+    }).trim();
     if (!status) {
       return { earlyReturn: 'No changes were needed.', usage: allUsage };
     }
 
-    const currentDiff = execSync('git diff', { cwd: repoDir, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+    const currentDiff = workingTreeDiff();
     const result = await validator.validateFix(userMessage, currentDiff);
     allUsage.push(...result.usage);
 
@@ -70,8 +86,7 @@ export async function runFixValidationLoop(
 
     if (round < 3) {
       LogSink.info(`${label}: validators request changes (round ${round}), revising...`, TraceTags.REVIEWER);
-      execSync('git checkout -- .', { cwd: repoDir, stdio: 'pipe' });
-      execSync('git clean -fd', { cwd: repoDir, stdio: 'pipe' });
+      resetWorkingTree();
       if (!primaryModel) break;
       try {
         const revision = primaryModel.pi.fix(
@@ -94,7 +109,7 @@ export async function runFixValidationLoop(
   let rejectionPrompt = '';
   if (generateFixPrompts) {
     try {
-      const lastDiff = execSync('git diff', { cwd: repoDir, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+      const lastDiff = workingTreeDiff();
       const { prompt, usage } = await validator.generateRejectionPrompt(userMessage, lastDiff, feedbackHistory);
       allUsage.push(...usage);
       if (prompt) {
@@ -105,8 +120,7 @@ export async function runFixValidationLoop(
     }
   }
 
-  execSync('git checkout -- .', { cwd: repoDir, stdio: 'pipe' });
-  execSync('git clean -fd', { cwd: repoDir, stdio: 'pipe' });
+  resetWorkingTree();
   return {
     earlyReturn: `Fix rejected after review: ${failure.summary}${rejectionPrompt}`,
     usage: allUsage,

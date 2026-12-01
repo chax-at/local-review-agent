@@ -2,6 +2,7 @@ import LogSink from '@chax-at/log-sink';
 import { TraceTags } from '../log/tags';
 import { chatWithFallback, type LlmClient } from './llm-client';
 import type { IModelUsage } from '../types';
+import { UNTRUSTED_CONTENT_RULE } from './personas';
 
 const MAX_RAW_ERROR_CHARS = 4000;
 /** Cap on the plain-error fallback shown when no LLM explanation is available. */
@@ -14,6 +15,7 @@ const SYSTEM_PROMPT = [
   '(e.g. Docker not running, a model endpoint unreachable, a bad config value, a network timeout).',
   "If the cause isn't clear from the error, say that plainly instead of guessing.",
   'Do not include the raw error/stack trace verbatim — summarize it.',
+  UNTRUSTED_CONTENT_RULE,
 ].join('\n');
 
 /**

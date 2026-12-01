@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
-import { context, propagation, SpanStatusCode, trace } from '@opentelemetry/api';
-import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { InMemorySpanExporter, TracerProvider, SimpleSpanProcessor } from '@opentelemetry/sdk-trace';
 import { runInRootSpan } from '../../src/instrumentation/tracing';
 
 describe('runInRootSpan', () => {
@@ -8,7 +9,8 @@ describe('runInRootSpan', () => {
 
   // The tracer of the app keeps the first registered provider, therefore all tests use the same one
   beforeAll(() => {
-    new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }).register();
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager());
+    trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] }));
   });
 
   beforeEach(() => {
@@ -18,7 +20,6 @@ describe('runInRootSpan', () => {
   afterAll(() => {
     trace.disable();
     context.disable();
-    propagation.disable();
   });
 
   it('starts a new trace with a link to the span of the caller', async () => {

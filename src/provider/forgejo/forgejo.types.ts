@@ -10,6 +10,10 @@ export interface IForgejoRepository {
   owner: IForgejoUser;
   archived?: boolean;
   mirror?: boolean;
+  /** True for a repo with no commits. Forgejo answers 404 on its `/pulls`. */
+  empty?: boolean;
+  /** False when the repo has the pull-request unit turned off. Forgejo answers 404 on its `/pulls`. */
+  has_pull_requests?: boolean;
   default_branch?: string;
   default_delete_branch_after_merge?: boolean;
 }

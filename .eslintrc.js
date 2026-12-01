@@ -26,6 +26,8 @@ module.exports = {
     // runtime crashes, so we keep the defensive checks and disable the rule.
     '@typescript-eslint/no-unnecessary-condition': ['off'],
     '@typescript-eslint/no-unnecessary-type-assertion': ['warn'],
+    // Warn: @chax-at/eslint-config 0.1 added this rule as an error; 70 existing functions have more than 3 parameters.
+    'max-params-no-constructor/max-params-no-constructor': ['warn', 3],
     '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', destructuredArrayIgnorePattern: '^_' }],
     'spaced-comment': ['error', 'always', { line: { markers: ['#region', '#endregion'] } }],
   },

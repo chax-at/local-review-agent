@@ -58,6 +58,26 @@ describe('runFixValidationLoop', () => {
     expect(result.earlyReturn).toBe('No changes were needed.');
   });
 
+  it('runs every git command without hooks and without a file-system monitor of the repository', async () => {
+    execSyncMock.mockReturnValue(' M src/a.ts');
+    const d = deps();
+    (d.validator as never as { validateFix: ReturnType<typeof vi.fn> }).validateFix.mockResolvedValue({
+      approved: false,
+      summary: 'wrong',
+      usage: [],
+    });
+
+    await runFixValidationLoop(d, 'req', 'orig', '/repo', undefined, true);
+
+    const gitCalls = execSyncMock.mock.calls.filter(([cmd]) => String(cmd).startsWith('git '));
+    expect(gitCalls.map(([cmd]) => cmd)).toEqual(
+      expect.arrayContaining(['git status --porcelain --ignore-submodules=all', 'git checkout -- .', 'git clean -fd']),
+    );
+    for (const [, opts] of gitCalls) {
+      expect(opts.env).toMatchObject({ GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null' });
+    }
+  });
+
   it('approves on round 1 and returns no early return', async () => {
     execSyncMock.mockReturnValueOnce(' M src/a.ts').mockReturnValueOnce('diff --git a/src/a.ts');
     const d = deps();
@@ -72,8 +92,8 @@ describe('runFixValidationLoop', () => {
   it('after 3 rejected rounds resets the tree and returns the failure summary', async () => {
     // Each round: status, diff. Rounds 1 and 2 also run checkout + clean before pi revises.
     execSyncMock.mockImplementation((cmd: string) => {
-      if (cmd === 'git status --porcelain') return ' M src/a.ts';
-      if (cmd === 'git diff') return 'diff';
+      if (cmd === 'git status --porcelain --ignore-submodules=all') return ' M src/a.ts';
+      if (cmd === 'git diff --no-ext-diff --no-textconv --ignore-submodules=all') return 'diff';
       return '';
     });
     const d = deps();
@@ -91,8 +111,8 @@ describe('runFixValidationLoop', () => {
 
   it('appends a suggested fix prompt when generateFixPrompts is true and the prompt is non-empty', async () => {
     execSyncMock.mockImplementation((cmd: string) => {
-      if (cmd === 'git status --porcelain') return ' M src/a.ts';
-      if (cmd === 'git diff') return 'diff';
+      if (cmd === 'git status --porcelain --ignore-submodules=all') return ' M src/a.ts';
+      if (cmd === 'git diff --no-ext-diff --no-textconv --ignore-submodules=all') return 'diff';
       return '';
     });
     const d = deps();
@@ -115,8 +135,8 @@ describe('runFixValidationLoop', () => {
 
   it('omits the suggested fix prompt when generateRejectionPrompt rejects', async () => {
     execSyncMock.mockImplementation((cmd: string) => {
-      if (cmd === 'git status --porcelain') return ' M src/a.ts';
-      if (cmd === 'git diff') return 'diff';
+      if (cmd === 'git status --porcelain --ignore-submodules=all') return ' M src/a.ts';
+      if (cmd === 'git diff --no-ext-diff --no-textconv --ignore-submodules=all') return 'diff';
       return '';
     });
     const d = deps();
@@ -132,8 +152,8 @@ describe('runFixValidationLoop', () => {
 
   it('breaks after round 1 without revising when there is no primary model', async () => {
     execSyncMock.mockImplementation((cmd: string) => {
-      if (cmd === 'git status --porcelain') return ' M src/a.ts';
-      if (cmd === 'git diff') return 'diff';
+      if (cmd === 'git status --porcelain --ignore-submodules=all') return ' M src/a.ts';
+      if (cmd === 'git diff --no-ext-diff --no-textconv --ignore-submodules=all') return 'diff';
       return '';
     });
     const d = deps({ primaryModel: null });
@@ -145,7 +165,9 @@ describe('runFixValidationLoop', () => {
     const result = await runFixValidationLoop(d, 'req', 'orig', '/repo', undefined, false);
     expect(result.earlyReturn).toBe('Fix rejected after review: not good');
     expect(validator.summarizeFailure).toHaveBeenCalledWith(['Round 1: wrong']);
-    expect(execSyncMock.mock.calls.filter((c) => c[0] === 'git diff')).toHaveLength(1);
+    expect(
+      execSyncMock.mock.calls.filter((c) => c[0] === 'git diff --no-ext-diff --no-textconv --ignore-submodules=all'),
+    ).toHaveLength(1);
   });
 });
 

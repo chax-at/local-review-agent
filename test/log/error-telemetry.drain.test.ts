@@ -1,16 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import LogSink, { LogLevel } from '@chax-at/log-sink';
-import { context, propagation, SpanStatusCode, trace } from '@opentelemetry/api';
-import { NodeTracerProvider, type ReadableSpan } from '@opentelemetry/sdk-trace-node';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { TracerProvider, type ReadableSpan } from '@opentelemetry/sdk-trace';
 import { metricMeters } from '../../src/instrumentation/metrics';
 import { ErrorTelemetryDrain } from '../../src/log/error-telemetry.drain';
 
 describe('ErrorTelemetryDrain', () => {
-  let provider: NodeTracerProvider;
+  let provider: TracerProvider;
 
   beforeEach(() => {
-    provider = new NodeTracerProvider();
-    provider.register();
+    provider = new TracerProvider();
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager());
+    trace.setGlobalTracerProvider(provider);
     LogSink.registerDrain(new ErrorTelemetryDrain(), {
       enabled: true,
       minLevel: LogLevel.Error,
@@ -23,7 +25,6 @@ describe('ErrorTelemetryDrain', () => {
     LogSink.reset();
     trace.disable();
     context.disable();
-    propagation.disable();
   });
 
   const logInActiveSpan = (log: () => void): ReadableSpan =>

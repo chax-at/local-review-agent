@@ -4,7 +4,7 @@ import { chatWithFallback, type LlmClient, type ILlmResponse } from './llm-clien
 import { mapWithConcurrency } from './concurrency';
 import type { IAuthoredFinding, IModelUsage } from '../types';
 import { DedupClustersSchema, dedupClustersJsonSchema, parseWithSchema } from './llm-schemas';
-import { LINTER_TONE } from './personas';
+import { LINTER_TONE, UNTRUSTED_CONTENT_RULE } from './personas';
 
 export interface IDedupeResult {
   /** Findings after collapsing same-run duplicates. Merged findings carry `contributingAuthors`. */
@@ -215,6 +215,7 @@ export class FindingDeduplicator {
       'For a cluster that merges 2+ findings, write one `mergedComment` that combines BOTH reasons for triggering so no information is lost.',
       'For a single-finding cluster, set mergedComment to "".',
       LINTER_TONE,
+      UNTRUSTED_CONTENT_RULE,
       'Be conservative: only merge findings that are genuinely the same issue. When in doubt, keep them separate.',
       'Return JSON: { "clusters": [ { "memberIndexes": [0, 2], "mergedComment": "..." }, { "memberIndexes": [1], "mergedComment": "" } ] }',
     ].join('\n');

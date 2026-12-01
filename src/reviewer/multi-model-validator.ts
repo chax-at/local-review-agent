@@ -15,7 +15,7 @@ import {
   textFixProposalsJsonSchema,
   parseWithSchema,
 } from './llm-schemas';
-import { LINTER_TONE } from './personas';
+import { LINTER_TONE, UNTRUSTED_CONTENT_RULE } from './personas';
 
 /**
  * A proposed inline ` ```suggestion ` edit for one finding: either a `replace`
@@ -204,6 +204,7 @@ export const NO_FIX_NEEDED =
 
 const JUDGE_SYSTEM_PROMPT = [
   'You are the final judge on code review findings where reviewers disagreed.',
+  UNTRUSTED_CONTENT_RULE,
   "For each finding you get the reviewers' round-1 votes and reasoning, and — when available — evidence",
   "gathered by inspecting the real repository to check whether the finding's claim holds up.",
   "Weigh the code evidence more heavily than opinion alone: if it contradicts a reviewer's claim, side with the evidence.",
@@ -512,6 +513,7 @@ export class MultiModelValidator {
 
     const systemPrompt = [
       'You are a senior code reviewer validating automated findings.',
+      UNTRUSTED_CONTENT_RULE,
       'For EACH finding, decide if it is genuinely worth flagging.',
       'A finding is worth posting if it is a real issue — be strict about noise, but do not',
       'dismiss findings that point out genuinely misleading or factually wrong information.',
@@ -642,6 +644,7 @@ export class MultiModelValidator {
 
     const systemPrompt = [
       'You are reconsidering code review findings where reviewers disagreed.',
+      UNTRUSTED_CONTENT_RULE,
       'Other reviewers saw the same finding and reached different conclusions — read their reasoning.',
       'Read their reasoning carefully, then make your final decision.',
       'A finding is worth posting if it is a REAL issue that the developer should act on.',
@@ -903,6 +906,7 @@ export class MultiModelValidator {
 
     const system = [
       'You propose tiny, safe inline suggestion edits for code-review findings.',
+      UNTRUSTED_CONTENT_RULE,
       'You may ONLY fix natural-language text: spelling, grammar and wording in',
       '  - code comments and docstrings,',
       '  - documentation / markdown files,',
@@ -1082,6 +1086,7 @@ export class MultiModelValidator {
     const baseSystem = isRound2
       ? [
           'You are reconsidering a text-only suggestion where reviewers disagreed in round 1.',
+          UNTRUSTED_CONTENT_RULE,
           'Other reviewers saw the same proposal and reached different conclusions — read their reasoning.',
           'These suggestions may only correct natural-language text (comments, docstrings, docs, human-facing strings/log messages).',
           'Approve (relevant=true) ONLY if the replacement changes natural-language text and leaves all executable code byte-for-byte identical, and the correction is accurate.',
@@ -1090,6 +1095,7 @@ export class MultiModelValidator {
         ].join('\n')
       : [
           'You are a senior reviewer evaluating a proposed text-only suggestion.',
+          UNTRUSTED_CONTENT_RULE,
           'These suggestions may only correct natural-language text: spelling, grammar and wording in comments, docstrings, doc/markdown files, and human-facing string literals/log messages.',
           'For EACH suggestion, compare the proposedReplacement against the surrounding context line by line.',
           'Approve (relevant=true) ONLY if it changes natural-language text and leaves all executable code byte-for-byte identical (same indentation and surrounding characters), and the correction is actually right.',
@@ -1164,6 +1170,7 @@ export class MultiModelValidator {
       try {
         const systemPrompt = [
           'You are reviewing a code fix.',
+          UNTRUSTED_CONTENT_RULE,
           `The user asked: ${JSON.stringify(userRequest.slice(0, 500))}`,
           'Review the diff. Return JSON: { "needsChange": true/false, "reason": "one paragraph" }',
           'Be honest: does this fix actually address the request and improve the code?',
@@ -1205,7 +1212,7 @@ export class MultiModelValidator {
 
     try {
       const response = await this.models[0].chat(
-        'Summarize why this fix could not be approved. Be concise (2-3 sentences).',
+        `Summarize why this fix could not be approved. Be concise (2-3 sentences).\n${UNTRUSTED_CONTENT_RULE}`,
         `Feedback from review rounds:\n${feedbackHistory.join('\n---\n')}`,
       );
       return {
@@ -1263,6 +1270,7 @@ export class MultiModelValidator {
       const response = await this.models[0].chat(
         [
           'You are writing a prompt for a code agent to fix issues that failed automated review.',
+          UNTRUSTED_CONTENT_RULE,
           'Write a clear, actionable prompt that the code agent can follow step by step.',
           'Include: what was requested, what went wrong, and exactly what needs to change.',
           'Be specific about files, lines, and expected behavior.',
@@ -1286,6 +1294,7 @@ export class MultiModelValidator {
       const response = await reviewer.chat(
         [
           'A colleague drafted a prompt for a code agent. Review it and improve it.',
+          UNTRUSTED_CONTENT_RULE,
           'Make it more precise: add file paths, line numbers, edge cases to handle.',
           'Remove vague instructions. Keep it actionable.',
           'Return the improved prompt as plain text (not JSON).',
@@ -1331,6 +1340,7 @@ export class MultiModelValidator {
       const response = await model.chat(
         [
           'You are writing a prompt for a code agent to fix issues found in a code review.',
+          UNTRUSTED_CONTENT_RULE,
           'Write ONE section per finding. Each section should:',
           '1. State the file and line',
           '2. Explain what is wrong and why',
@@ -1358,6 +1368,7 @@ export class MultiModelValidator {
       const response = await model.chat(
         [
           'A colleague drafted a prompt for a code agent to fix review findings.',
+          UNTRUSTED_CONTENT_RULE,
           'Review the draft and improve it:',
           '- Add missing file paths or line numbers',
           '- Correct any misunderstandings of the findings',

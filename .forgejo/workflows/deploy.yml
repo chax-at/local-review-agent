@@ -1,10 +1,10 @@
 # Builds a reproducible image on every push to main, pushes it to oci.chax.at
 # (a Zot registry, published to via Forgejo OIDC workload identity + buildah/
 # skopeo — daemonless, no Docker socket needed), then deploys it to every
-# production instance (the Bitbucket Server, Bitbucket Cloud and Forgejo
-# pollers), which run side by side on the same host with separate persisted
-# data/repos dirs. An instance uses docker-compose.<instance>.yml as an
-# override when that file exists.
+# production instance (the Bitbucket Cloud and Forgejo pollers), which run
+# side by side on the same host with separate persisted data/repos dirs. An
+# instance uses docker-compose.<instance>.yml as an override when that file
+# exists.
 #
 # Adjust `runs-on: docker` below if your runner uses a different label.
 name: deploy
@@ -88,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        instance: [server, cloud, forge]
+        instance: [cloud, forge]
     steps:
       - name: Checkout
         uses: actions/checkout@v6

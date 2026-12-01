@@ -5,15 +5,17 @@ import {
   Span,
   SpanProcessor,
   TraceIdRatioBasedSampler,
-} from '@opentelemetry/sdk-trace-node';
+} from '@opentelemetry/sdk-trace';
 import { ATTR_HTTP_RESPONSE_STATUS_CODE } from '@opentelemetry/semantic-conventions';
 
-// Limits the memory of a long trace (e.g. a poll cycle over many repos). A dropped span still counts for the error
-// status and for the open local roots of its trace.
-const MAX_BUFFERED_SPANS_PER_TRACE = 1000;
-// Above the limit, a small reserve keeps the error spans and the local roots of a full trace.
-// The error spans leave the last reserved place free, because the local root usually ends last.
-const RESERVED_SPANS_PER_TRACE = 10;
+// Limits the memory and the size of a long trace (e.g. a poll cycle over many repos). Above the limit, only the first
+// error span and the local roots of a failed trace are exported. A dropped local root still closes its trace.
+const MAX_SPANS_PER_TRACE = 1000;
+// Limits the memory of all traces together (e.g. several runs that are open at the same time)
+const MAX_BUFFERED_SPANS = 20_000;
+// A span can end after the last local root of its trace (e.g. an HTTP call that is not awaited). The last failed
+// traces are kept with their span count, so that such a span is still exported.
+const MAX_REMEMBERED_FAILED_TRACES = 1000;
 
 // The undici instrumentation marks every HTTP call with a 4xx answer as error, also the expected ones (e.g. the 404
 // for a repo without a .carrot.jsonc). Server errors (5xx) and network errors still count, and a failed run logs an
@@ -21,7 +23,10 @@ const RESERVED_SPANS_PER_TRACE = 10;
 const UNDICI_SCOPE = '@opentelemetry/instrumentation-undici';
 
 interface IPendingTrace {
-  spans: ReadableSpan[];
+  // The spans that ended before the first error span. A failed trace exports its spans when they end.
+  bufferedSpans: ReadableSpan[];
+  // Buffered and exported spans
+  keptSpanCount: number;
   hasError: boolean;
   // A trace can have more than one local root (e.g. several spans with the same remote parent)
   openLocalRoots: number;
@@ -29,13 +34,18 @@ interface IPendingTrace {
 
 /**
  * Exports a trace if its trace id is in the sample ratio or if one of its spans has the error status.
- * The error status is only known at the end, therefore the spans of the other traces are buffered until the
- * local root span ends.
+ * The error status is only known when a span ends, therefore the spans of the other traces are buffered: the first
+ * error span exports them, and from then on each span of the trace is exported when it ends. A trace whose local roots
+ * end without an error is dropped.
  */
 export class TailSamplingSpanProcessor implements SpanProcessor {
   private readonly ratioSampler: TraceIdRatioBasedSampler;
 
   private readonly pendingTraces = new Map<string, IPendingTrace>();
+
+  private readonly keptSpanCountByFailedTraceId = new Map<string, number>();
+
+  private bufferedSpanCount = 0;
 
   constructor(
     private readonly exportProcessor: SpanProcessor,
@@ -47,9 +57,7 @@ export class TailSamplingSpanProcessor implements SpanProcessor {
   public onStart(span: Span, parentContext: Context): void {
     const { traceId } = span.spanContext();
     if (TailSamplingSpanProcessor.isLocalRoot(span) && !this.isInSampleRatio(traceId)) {
-      const pendingTrace = this.pendingTraces.get(traceId) ?? { spans: [], hasError: false, openLocalRoots: 0 };
-      pendingTrace.openLocalRoots++;
-      this.pendingTraces.set(traceId, pendingTrace);
+      this.openLocalRoot(traceId);
     }
     this.exportProcessor.onStart(span, parentContext);
   }
@@ -59,54 +67,105 @@ export class TailSamplingSpanProcessor implements SpanProcessor {
     const isError = TailSamplingSpanProcessor.isError(span);
     const pendingTrace = this.pendingTraces.get(traceId);
     if (!pendingTrace) {
-      // The trace is in the sample ratio, or the span ended after its local root span
-      if (isError || this.isInSampleRatio(traceId)) {
+      // The trace is in the sample ratio, or the span ended after the last local root of its trace
+      if (this.isInSampleRatio(traceId) || this.keepLateSpan(traceId, isError)) {
         this.exportProcessor.onEnd(span);
       }
       return;
     }
 
     const isLocalRoot = TailSamplingSpanProcessor.isLocalRoot(span);
-    pendingTrace.hasError = pendingTrace.hasError || isError;
-    if (TailSamplingSpanProcessor.canBuffer(pendingTrace.spans.length, isError, isLocalRoot)) {
-      pendingTrace.spans.push(span);
+    const isFirstError = isError && !pendingTrace.hasError;
+    if (isFirstError) {
+      pendingTrace.hasError = true;
+      this.releaseBufferedSpans(pendingTrace).forEach((bufferedSpan) => this.exportProcessor.onEnd(bufferedSpan));
+    }
+    if (pendingTrace.hasError) {
+      this.exportSpan(span, pendingTrace, isFirstError || isLocalRoot);
+    } else {
+      this.bufferSpan(span, pendingTrace);
     }
     if (isLocalRoot) {
-      pendingTrace.openLocalRoots--;
-    }
-    if (pendingTrace.openLocalRoots > 0) {
-      return;
-    }
-
-    this.pendingTraces.delete(traceId);
-    if (pendingTrace.hasError) {
-      pendingTrace.spans.forEach((pendingSpan) => this.exportProcessor.onEnd(pendingSpan));
+      this.closeLocalRoot(traceId, pendingTrace);
     }
   }
 
   public async forceFlush(): Promise<void> {
-    this.exportBufferedErrorSpans();
     return this.exportProcessor.forceFlush();
   }
 
   public async shutdown(): Promise<void> {
-    this.exportBufferedErrorSpans();
     this.pendingTraces.clear();
+    this.bufferedSpanCount = 0;
     return this.exportProcessor.shutdown();
   }
 
+  private openLocalRoot(traceId: string): void {
+    const pendingTrace = this.pendingTraces.get(traceId) ?? {
+      bufferedSpans: [],
+      keptSpanCount: 0,
+      hasError: false,
+      openLocalRoots: 0,
+    };
+    pendingTrace.openLocalRoots++;
+    this.pendingTraces.set(traceId, pendingTrace);
+  }
+
+  private exportSpan(span: ReadableSpan, pendingTrace: IPendingTrace, isExportedAboveLimit: boolean): void {
+    if (pendingTrace.keptSpanCount >= MAX_SPANS_PER_TRACE && !isExportedAboveLimit) {
+      return;
+    }
+    pendingTrace.keptSpanCount++;
+    this.exportProcessor.onEnd(span);
+  }
+
+  private bufferSpan(span: ReadableSpan, pendingTrace: IPendingTrace): void {
+    if (pendingTrace.keptSpanCount >= MAX_SPANS_PER_TRACE || this.bufferedSpanCount >= MAX_BUFFERED_SPANS) {
+      return;
+    }
+    pendingTrace.keptSpanCount++;
+    pendingTrace.bufferedSpans.push(span);
+    this.bufferedSpanCount++;
+  }
+
+  private releaseBufferedSpans(pendingTrace: IPendingTrace): ReadableSpan[] {
+    const { bufferedSpans } = pendingTrace;
+    pendingTrace.bufferedSpans = [];
+    this.bufferedSpanCount -= bufferedSpans.length;
+    return bufferedSpans;
+  }
+
+  private closeLocalRoot(traceId: string, pendingTrace: IPendingTrace): void {
+    pendingTrace.openLocalRoots--;
+    if (pendingTrace.openLocalRoots > 0) {
+      return;
+    }
+    this.pendingTraces.delete(traceId);
+    this.releaseBufferedSpans(pendingTrace);
+    if (pendingTrace.hasError) {
+      this.rememberFailedTrace(traceId, pendingTrace.keptSpanCount);
+    }
+  }
+
   /**
-   * A pending trace is never in the sample ratio, therefore only the traces with an error are exported.
-   * The local root can still be open (e.g. a review run), therefore the trace stays pending and the spans that end
-   * later are exported when the local root ends.
+   * A span that ends after the last local root of its trace is exported if the trace failed, also if the trace fails
+   * only by this span, and it counts for the limit of the trace.
    */
-  private exportBufferedErrorSpans(): void {
-    for (const pendingTrace of this.pendingTraces.values()) {
-      if (!pendingTrace.hasError) {
-        continue;
-      }
-      pendingTrace.spans.forEach((pendingSpan) => this.exportProcessor.onEnd(pendingSpan));
-      pendingTrace.spans = [];
+  private keepLateSpan(traceId: string, isError: boolean): boolean {
+    const keptSpanCount = this.keptSpanCountByFailedTraceId.get(traceId) ?? (isError ? 0 : undefined);
+    if (keptSpanCount === undefined || keptSpanCount >= MAX_SPANS_PER_TRACE) {
+      return false;
+    }
+    this.rememberFailedTrace(traceId, keptSpanCount + 1);
+    return true;
+  }
+
+  private rememberFailedTrace(traceId: string, keptSpanCount: number): void {
+    this.keptSpanCountByFailedTraceId.set(traceId, keptSpanCount);
+    if (this.keptSpanCountByFailedTraceId.size > MAX_REMEMBERED_FAILED_TRACES) {
+      // A Map keeps the insertion order: the first id is the oldest
+      const [oldestTraceId] = this.keptSpanCountByFailedTraceId.keys();
+      this.keptSpanCountByFailedTraceId.delete(oldestTraceId);
     }
   }
 
@@ -123,19 +182,6 @@ export class TailSamplingSpanProcessor implements SpanProcessor {
     }
     const statusCode = span.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE];
     return typeof statusCode !== 'number' || statusCode >= 500;
-  }
-
-  private static canBuffer(bufferedCount: number, isError: boolean, isLocalRoot: boolean): boolean {
-    if (bufferedCount < MAX_BUFFERED_SPANS_PER_TRACE) {
-      return true;
-    }
-    if (isLocalRoot) {
-      return bufferedCount < MAX_BUFFERED_SPANS_PER_TRACE + RESERVED_SPANS_PER_TRACE;
-    }
-    if (isError) {
-      return bufferedCount < MAX_BUFFERED_SPANS_PER_TRACE + RESERVED_SPANS_PER_TRACE - 1;
-    }
-    return false;
   }
 
   private static isLocalRoot(span: ReadableSpan): boolean {
