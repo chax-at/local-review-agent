@@ -5,6 +5,9 @@ dist
 .env
 repos
 data
+# Runtime dirs of a compose instance: dind image store (root-owned) and pi temp workspaces
+docker
+tmp
 *.log
 .idea
 .vscode
