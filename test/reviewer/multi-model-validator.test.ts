@@ -4,6 +4,10 @@ import {
   pickRandom,
   formatJudgedValidationNotes,
   NO_FIX_NEEDED,
+  NOTE_NO_VALIDATOR_ANSWERED,
+  NOTE_NO_VALIDATOR_CONFIGURED,
+  NOTE_ONLY_AUTHORS,
+  NOTE_PI_DID_NOT_CHECK,
 } from '../../src/reviewer/multi-model-validator';
 import type { IFixProposal } from '../../src/reviewer/multi-model-validator';
 import type { LlmClient } from '../../src/reviewer/llm-client';
@@ -200,7 +204,7 @@ describe('MultiModelValidator', () => {
       const result = await v.validateFindings([authored({ author: 'M1' })], 'diff', noCtx);
       expect(m1.chat).not.toHaveBeenCalled();
       expect(result.findings).toHaveLength(1); // conservative keep — no eligible voters
-      expect(result.findings[0].validationNotes).toBe('');
+      expect(result.findings[0].validationNotes).toBe(NOTE_ONLY_AUTHORS);
     });
 
     it('keeps a contested finding after deliberation when at least one model still defends it', async () => {
@@ -252,6 +256,15 @@ describe('MultiModelValidator', () => {
       const v = new MultiModelValidator([m1]);
       const result = await v.validateFindings([authored()], 'diff', noCtx);
       expect(result.findings).toHaveLength(1);
+      expect(result.findings[0].validationNotes).toBe(NOTE_NO_VALIDATOR_ANSWERED);
+    });
+
+    it('ignores a vote with a non-integer index', async () => {
+      const m1 = mockClient('M1', '{"results":[{"index":0.5,"relevant":false,"thought":"n","infoRequest":""}]}');
+      const v = new MultiModelValidator([m1]);
+      const result = await v.validateFindings([authored()], 'diff', noCtx);
+      expect(result.findings).toHaveLength(1);
+      expect(result.findings[0].validationNotes).toBe(NOTE_NO_VALIDATOR_ANSWERED);
     });
 
     it('counts findings filtered in round 1 when all 3 validators say noise', async () => {
@@ -506,9 +519,10 @@ describe('MultiModelValidator', () => {
       expect(out).not.toContain('pi (');
     });
 
-    it('omits the evidence line when no pi evidence is available', () => {
+    it('says that pi did not check the finding when no pi evidence is available', () => {
       const out = formatJudgedValidationNotes([], undefined, 'no evidence, deciding from votes', 'Fable', null);
       expect(out).not.toContain('pi verified against the code');
+      expect(out).toContain(NOTE_PI_DID_NOT_CHECK);
       expect(out).toContain('no evidence, deciding from votes');
     });
 
@@ -582,12 +596,11 @@ describe('MultiModelValidator', () => {
       expect(result.findings[0].validationNotes).toContain('deciding without evidence');
     });
 
-    it('conservatively keeps a split finding the judge itself authored, without calling the judge', async () => {
+    it('lets the judge decide on a split finding it authored itself', async () => {
       // 3 models so round 1 can produce a real split while excluding the
       // author (M1, who also happens to be models[0] / the judge): M2 and M3
-      // vote 1-1, so it's contested — but M1 can't judge its own finding, and
-      // there's no second judge to fall back to, so it must be kept as-is.
-      const m1 = mockClient('M1', 'unused — must never be called');
+      // vote 1-1, so it's contested, and M1 still decides as the judge.
+      const m1 = mockClient('M1', '{"results":[{"index":0,"relevant":true,"thought":"judge keeps it"}]}');
       const m2 = mockClient('M2', '{"results":[{"index":0,"relevant":true,"thought":"looks real","infoRequest":""}]}');
       const m3 = mockClient('M3', '{"results":[{"index":0,"relevant":false,"thought":"looks like noise","infoRequest":""}]}');
       const v = new MultiModelValidator([m1, m2, m3]);
@@ -603,10 +616,10 @@ describe('MultiModelValidator', () => {
         piVerify,
       );
 
-      expect(m1.chat).not.toHaveBeenCalled();
+      expect(m1.chat).toHaveBeenCalledTimes(1);
       expect(result.findings).toHaveLength(1);
       expect(result.discardedRound2).toBe(0);
-      expect(result.findings[0].validationNotes).not.toContain('Final decision');
+      expect(result.findings[0].validationNotes).toContain('**M1 (also an author of this finding) says:** judge keeps it');
       expect(result.findings[0].validationNotes).toContain('looks real');
       expect(result.findings[0].validationNotes).toContain('looks like noise');
     });
@@ -632,6 +645,7 @@ describe('MultiModelValidator', () => {
       expect(result.findings[0].validationNotes).not.toContain('Final decision');
       expect(result.findings[0].validationNotes).toContain('round1 real');
       expect(result.findings[0].validationNotes).toContain('round1 noise');
+      expect(result.findings[0].validationNotes).toContain('The call to judge M1 failed, so no judge decided.');
     });
 
     it('conservatively keeps the finding when the judge returns unparseable JSON', async () => {
@@ -651,6 +665,7 @@ describe('MultiModelValidator', () => {
       expect(result.findings[0].validationNotes).not.toContain('Final decision');
       expect(result.findings[0].validationNotes).toContain('round1 real');
       expect(result.findings[0].validationNotes).toContain('round1 noise');
+      expect(result.findings[0].validationNotes).toContain('Judge M1 gave an answer that could not be read');
     });
 
     it('conservatively keeps a finding the judge omits from its response', async () => {
@@ -687,6 +702,31 @@ describe('MultiModelValidator', () => {
       expect(kept1.validationNotes).not.toContain('Final decision');
       expect(kept1.validationNotes).toContain('r1-B');
       expect(kept1.validationNotes).toContain('r1-noise-B');
+      expect(kept1.validationNotes).toContain('Judge M1 did not answer for this finding.');
+      expect(kept0.validationNotes).not.toContain('did not answer');
+    });
+  });
+
+  describe('notes for findings that no validator checked', () => {
+    it('marks every finding when no validator is configured', async () => {
+      const v = new MultiModelValidator([]);
+      const result = await v.validateFindings([authored()], 'diff', noCtx);
+      expect(result.findings[0].validationNotes).toBe(NOTE_NO_VALIDATOR_CONFIGURED);
+    });
+  });
+
+  describe('repeated indexes in a vote', () => {
+    it('counts only the first answer of a model that repeats an index', async () => {
+      // M1 answers index 0 with "real" and then "noise": only the first answer counts, so the vote is unanimous.
+      const m1 = mockClient(
+        'M1',
+        '{"results":[{"index":0,"relevant":true,"thought":"real","infoRequest":""},{"index":0,"relevant":false,"thought":"noise","infoRequest":""}]}',
+      );
+      const v = new MultiModelValidator([m1]);
+      const result = await v.validateFindings([authored()], 'diff', noCtx);
+      expect(result.findings).toHaveLength(1);
+      expect(result.findings[0].validationNotes).not.toContain('Not important');
+      expect(m1.chat).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -771,10 +811,11 @@ describe('MultiModelValidator', () => {
   });
 
   describe('validateFix', () => {
-    it('approves with no models', async () => {
+    it('does not approve when no validator is configured', async () => {
       const v = new MultiModelValidator([]);
       const result = await v.validateFix('fix this', 'diff');
-      expect(result.approved).toBe(true);
+      expect(result.approved).toBe(false);
+      expect(result.noValidatorAnswered).toBe(true);
     });
 
     it('approves when all models say no change needed', async () => {
@@ -794,12 +835,13 @@ describe('MultiModelValidator', () => {
       expect(result.summary).toContain('missing null check');
     });
 
-    it('skips validation when all models fail to parse', async () => {
+    it('does not approve when no validator gives a readable answer', async () => {
       const m1 = mockClient('M1', 'garbage');
       const v = new MultiModelValidator([m1]);
       const result = await v.validateFix('fix this', 'diff');
-      expect(result.approved).toBe(true);
-      expect(result.summary).toContain('skipping');
+      expect(result.approved).toBe(false);
+      expect(result.noValidatorAnswered).toBe(true);
+      expect(result.summary).toContain('No validator answered');
     });
   });
 });
@@ -874,6 +916,18 @@ describe('MultiModelValidator — validateSuggestions', () => {
     expect(result.approvedSuggestions.size).toBe(0);
     expect(result.discardedRound1).toBe(0);
     expect(result.discardedRound2).toBe(0);
+  });
+
+  it('counts only the first answer of a validator that repeats a suggestion index', async () => {
+    // "approve" then "reject" for the same index: only the approval counts, so no round 2 runs.
+    const m1 = mockClient(
+      'M1',
+      '{"results":[{"index":0,"relevant":true,"thought":"fits"},{"index":0,"relevant":false,"thought":"wrong"}]}',
+    );
+    const v = new MultiModelValidator([m1]);
+    const result = await v.validateSuggestions([finding1], [replaceProposal(0)], new Map([[0, 'context A']]));
+    expect(result.approvedSuggestions.size).toBe(1);
+    expect(m1.chat).toHaveBeenCalledTimes(1);
   });
 
   it('returns empty result when no validators are configured', async () => {

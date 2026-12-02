@@ -50,7 +50,7 @@ cp .env.sample .env
 | `MODEL1_OUTPUT_COST` | Optional | Cost per 1M output tokens |
 | `MODEL1_REVIEW` | Optional | Set `true` to run the review pass (Docker pi-runner) with this model; the first review-enabled model also handles fix/propose/lint |
 | `MODEL1_ROLES` | Optional | Review personas this model runs, comma-separated (e.g. `security,correctness`). The model runs the review pass **once per role**, each with a role-focused prompt. Allowed: `correctness`, `security`, `readability`, `generic` (all-round), `vegetable-police` (guideline compliance; auto-skipped for repos without guideline files), `ai-generated-code` (hunts bugs typical of LLM-authored code: hallucinated APIs, tests that mirror the implementation instead of checking behavior, confident-looking-but-wrong logic). Default: `generic`. If no review model covers `correctness` or `generic`, the bot starts with a warning (valid for specialized deployments). See [Review personas](#review-personas-roles). |
-| `MODEL1_VALIDATE` | Optional | Set `false` to exclude this model from the validator pool (defaults to `true`). Use for review-only deployments whose endpoint doesn't speak `/chat/completions` — e.g. Azure responses-API codex models — so the bot doesn't try to vote with them and 400. |
+| `MODEL1_VALIDATE` | Optional | Set `false` to exclude this model from the validator pool (defaults to `true`). Use for review-only deployments whose endpoint doesn't speak `/chat/completions` — e.g. Azure responses-API codex models — so the bot doesn't try to vote with them and 400. Keep at least one validator: without one, every fix, autofix and ticket change is dropped unchecked. |
 | `MODEL1_PROVIDER` | When `MODEL1_REVIEW=true` | pi-runner provider — must match the model. Supported: `anthropic`, `google` (Gemini), `google-vertex`, `openai`, `azure`, `openrouter`, `xai`, `deepseek`, `mistral`, `groq`, `meta`. The key is forwarded to pi under that provider's env var (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, …). Defaults to `azure` — a Claude/Gemini model left on that default returns a 404. The old pi name `azure-openai-responses` still works and means `azure`. |
 | `MODEL1_DOCKER_IMAGE` | When `MODEL1_REVIEW=true` | Docker image for the pi-runner container (e.g. `lgr-pi-runner:latest`) |
 | `MODEL1_TIMEOUT_MS` | When `MODEL1_REVIEW=true` | Timeout in milliseconds for the pi-runner container |
@@ -591,10 +591,10 @@ Each PR review walks through nine stages. Every stage is best-effort: if a stage
 - The model returns `{results: [{index, relevant, thought, infoRequest}, …]}`. The `infoRequest` field (free text — a specific path or symbol) flags "I'd need more context to judge this confidently".
 - The schema is sent strict via JSON Schema, but parsing is **lenient**: if a model (e.g. one with `SUPPORTS_STRUCTURED_OUTPUT=false`) returns the base shape without `infoRequest`, its vote is still accepted with an empty request.
 - Per finding, the votes are tallied:
-  - **Unanimous yes** or **no validator responded** → keep.
+  - **Unanimous yes** or **no validator responded** → keep. With no vote, the comment says `No validator answered.`
   - **Unanimous no** → discard (logged + counted in the summary's "validators discarded N" line).
   - **Split** → contested, sent to round 2.
-- The author rule ensures a model can't validate its own opinion. If a finding's *only* eligible voter is the author, the finding is conservatively kept with no notes.
+- The author rule ensures a model can't validate its own opinion. If a finding's *only* eligible voter is the author, the finding is conservatively kept, and the comment says that every validator wrote the finding itself.
 
 **Stage 8b — Info-gather, follow-up pass.** Only triggered if at least one contested finding has a non-empty `infoRequest`.
 - Requests are grouped by the finding's file (within-file dedup so the same DTO ask from 3 validators only fetches once).
@@ -603,7 +603,7 @@ Each PR review walks through nine stages. Every stage is best-effort: if a stage
 - Failure here degrades silently: round 2 just runs with whatever context already existed.
 
 **Stage 8c — Validation, round 2.** Contested findings are settled one of two ways:
-- **Pi-grounded judge (the actual path whenever any review-enabled model exists).** Pi — run under the first review-enabled model, `reviewModels[0]`, not separately configurable — checks each contested finding directly against the real code (read + bash tools, repo mounted read-only — it verifies, never edits) and returns supporting evidence. One judge model — pinned by `REVIEW_JUDGE_MODEL_SLOT`, or the first available validator by default, and not necessarily the same model that ran pi — then reads the finding, its round-1 votes, and pi's evidence, and decides directly: no revote, no unanimous-reject counting. Set `REVIEW_ALWAYS_JUDGE=true` to send every finding round 1 didn't unanimously reject through this judge, not just split votes. A finding the judge itself authored can't be judged independently (no other single judge to ask) and is conservatively kept. The rendered notes show both: `**pi (<model that ran it>) verified against the code:** <evidence>` then `**<judge name> says:** <reasoning>`.
+- **Pi-grounded judge (the actual path whenever any review-enabled model exists).** Pi — run under the first review-enabled model, `reviewModels[0]`, not separately configurable — checks each contested finding directly against the real code (read + bash tools, repo mounted read-only — it verifies, never edits) and returns supporting evidence. One judge model — pinned by `REVIEW_JUDGE_MODEL_SLOT`, or the first available validator by default, and not necessarily the same model that ran pi — then reads the finding, its round-1 votes, and pi's evidence, and decides directly: no revote, no unanimous-reject counting. Set `REVIEW_ALWAYS_JUDGE=true` to send every finding round 1 didn't unanimously reject through this judge, not just split votes. The judge also decides on findings it authored itself. The rendered notes show both: `**pi (<model that ran it>) verified against the code:** <evidence>` then `**<judge name> says:** <reasoning>`.
 - **Plain deliberation (fallback, no pi evidence available).** Contested findings are re-asked, this time each model also sees **every peer's round-1 reasoning**. Same author-exclusion. A finding is discarded only if every responding round-2 voter rejects it; any defender keeps it — intentionally biased toward keeping signal.
 - All vote entries (round 1 + round 2, every model) are rendered into the final inline comment as a "Valid finding / Not important" block under each finding, so the human reader can see the disagreement either way.
 
@@ -611,14 +611,14 @@ Each PR review walks through nine stages. Every stage is best-effort: if a stage
 
 **Posting.** Each inline comment carries a `*Found by …*` attribution line naming the model(s) and persona(s) that produced the finding — e.g. `Found by Model1 (security)`, or `Found by Model1 (security), Model2 (generic)` when dedup merged findings from several sources (personas of the same model are grouped: `Model1 (security, correctness)`). Inline comments are posted **best-effort**: one rejected comment (e.g. out-of-diff anchor) is logged and skipped, not fatal. Only if *every* comment fails does the run throw — nothing was posted, so the retry next cycle can't duplicate. The summary post is also non-fatal: once inline comments are out, a failed summary must not prevent the poller from saving review state (that would re-post everything next cycle).
 
-The PR summary comment carries: severity counts, skipped files, optional fix-prompt, and the token/cost footer aggregating every model's usage across exploration + review + dedup + gather + validation + propose.
+The PR summary comment carries: severity counts, skipped files, failed review runs, inline comments that could not be posted, optional fix-prompt, and the token/cost footer aggregating every model's usage across exploration + review + dedup + gather + validation + propose.
 
 ### Robustness guarantees
 
 | Failure mode | Behavior |
 |--------------|----------|
 | All review models fail | "Automated review failed" comment posted (no false-positive "no issues"). Auto-review retries next cycle, **at most 3 attempts total**, then gives up (a `@mention` review still works). On the final attempt the comment also gets a plain-language explanation from the failure-explainer model, when one is configured. |
-| One review model fails | Other models' findings are still pooled. |
+| One review model fails | Other models' findings are still pooled. The summary names the failed run(s), because their findings are missing. |
 | Provider can't fetch a file | That file's findings move to a fallback diff-only group instead of a whole-file group. |
 | Dedup LLM throws / returns garbage | That file's findings stay unmerged — never dropped. |
 | PR metadata fetch fails | Logged as a warning; review proceeds without the PR title/description in `pr-context.md`. |
@@ -634,11 +634,12 @@ The PR summary comment carries: severity counts, skipped files, optional fix-pro
 | `git grep` finds nothing | Returns empty hits (exit code 1 is treated as "no matches", not failure). |
 | Validator omits `infoRequest` field | Lenient fallback parse — vote still counted. |
 | Validator returns malformed JSON | That model abstains for that group; other models still vote. |
-| All validators abstain on a finding | Conservatively kept (no false-discard). |
+| All validators abstain on a finding | Conservatively kept (no false-discard). The comment says `No validator answered.` |
+| Whole validation throws | All findings are kept, and each comment says that validation failed. |
 | Follow-up gather throws | Round 2 falls back to the original `additionalContextByFile`. |
-| Pi verification (round-2 judge) throws | Judge decides on round-1 votes alone, with no code evidence. |
-| Judge returns unparseable JSON, or the call itself fails | That group's findings are kept conservatively (no false-discard). |
-| One inline comment fails to post | Skipped (logged); the rest still post; review state is saved. |
+| Pi verification (round-2 judge) throws | Judge decides on round-1 votes alone, with no code evidence. The comment says that pi did not check the finding. |
+| Judge returns unparseable JSON, the call itself fails, or the judge leaves a finding out | Those findings are kept conservatively (no false-discard), and each comment says why no judge decided. |
+| One inline comment fails to post | Skipped (logged); the rest still post; review state is saved. The summary says how many comments could not be posted. |
 | ALL inline comments fail to post | Run throws → state not saved → full retry next cycle (cannot duplicate, nothing was posted). Counts toward the 3-attempt cap. |
 | Summary comment fails to post | Logged, non-fatal — inline comments are already out and state gets saved. |
 | `REVIEW_MAX_INFO_TOKENS=0` | Whole info-gather pipeline disables; pure validation still runs. |
@@ -700,6 +701,7 @@ The single `MODELn_API_KEY` you set serves both paths (forwarded to pi under the
 2. If all validators approve, the PR is created.
 3. If any validator flags issues, the feedback is fed back for revision.
 4. Up to 3 rounds. If validators cannot agree, the failure is summarized and the fix is abandoned.
+5. Every fix needs a validator check, also in the ticket flow. If no validator is configured, or no validator gives a readable answer, the fix is dropped and the reply says why.
 
 ### Cost tracking
 

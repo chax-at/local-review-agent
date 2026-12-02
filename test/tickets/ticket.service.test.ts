@@ -77,7 +77,13 @@ export function buildDeps(overrides: Partial<ITicketServiceDeps> = {}): ITicketS
     state: state as never,
     carrotConfig: carrotConfig as never,
     implementModel: { name: 'Impl', pi: pi as never, roles: ['generic'], inputCostPer1M: 0, outputCostPer1M: 0 },
-    multiValidator: { hasModels: false, withRandomSubset: vi.fn().mockReturnThis() } as never,
+    // An approving council: every fix needs a validator, so the happy path has one.
+    multiValidator: {
+      hasModels: true,
+      modelNames: ['V'],
+      withRandomSubset: vi.fn().mockReturnThis(),
+      validateFix: vi.fn().mockResolvedValue({ approved: true, summary: 'ok', usage: [] }),
+    } as never,
     maxValidators: 0,
     repoPicker: { pick: vi.fn(async (_t: unknown, c: unknown[]) => ({ repo: c[0] ?? null, usage: [] })) } as never,
     failureExplainer: { isEnabled: false, explain: vi.fn() } as never,
@@ -263,7 +269,8 @@ describe('TicketService.runTicket', () => {
   beforeEach(() => {
     deps = buildDeps();
     deps.jira.searchIssues.mockResolvedValueOnce(['ABC-1']).mockResolvedValueOnce([]);
-    execSyncMock.mockReset().mockReturnValue('');
+    // The fix loop reads `git status` through execSync: report a change so it validates.
+    execSyncMock.mockReset().mockImplementation((cmd: string) => (cmd.startsWith('git status') ? ' M a.ts' : ''));
   });
 
   const pi = () => deps.implementModel!.pi as never as Record<string, ReturnType<typeof vi.fn>>;
@@ -461,10 +468,39 @@ describe('TicketService.runTicket', () => {
     const svc = new TicketService(deps);
     await svc.init();
     await svc.pollTickets();
-    // With hasModels=false the loop is skipped; a clean tree after pi means nothing to deliver.
+    // A clean tree after pi means nothing to deliver, before the fix loop runs.
     expect(deps.state.tickets['ABC-1']).toMatchObject({
       attempts: 1,
       lastError: expect.stringContaining('No changes were needed'),
+    });
+  });
+
+  it('no validator answers: the unchecked fix is dropped, nothing is pushed', async () => {
+    git().execGit.mockImplementation((args: string[]) => (args[0] === 'status' ? ' M a.ts' : ''));
+    const silentValidator = {
+      hasModels: true,
+      modelNames: ['V'],
+      validateFix: vi.fn().mockResolvedValue({
+        approved: false,
+        summary: 'No validator answered, so no validator checked the fix.',
+        usage: [],
+        noValidatorAnswered: true,
+      }),
+    };
+    (deps.multiValidator as never as { withRandomSubset: ReturnType<typeof vi.fn> }).withRandomSubset.mockReturnValue(
+      silentValidator,
+    );
+    deps.jira.getIssueForRun.mockResolvedValue(issueBase);
+    const svc = new TicketService(deps);
+    await svc.init();
+    await svc.pollTickets();
+
+    expect(git().createBranchCommitAndPush).not.toHaveBeenCalled();
+    expect(git().commitAndPush).not.toHaveBeenCalled();
+    expect(pi().fix).not.toHaveBeenCalled();
+    expect(deps.state.tickets['ABC-1']).toMatchObject({
+      attempts: 1,
+      lastError: expect.stringContaining('Fix not applied: No validator answered'),
     });
   });
 

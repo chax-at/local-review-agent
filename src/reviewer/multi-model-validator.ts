@@ -45,6 +45,8 @@ export interface IFixValidationResult {
   approved: boolean;
   summary: string;
   usage: IModelUsage[];
+  /** True when no validator gave a readable answer, so nobody checked the fix. */
+  noValidatorAnswered?: boolean;
 }
 
 export interface ISuggestionValidationResult {
@@ -93,11 +95,18 @@ function renderEntriesForPrompt(entries: IVoteEntry[]): string[] {
   });
 }
 
+export const NOTE_NO_VALIDATOR_ANSWERED = '*No validator answered.*';
+export const NOTE_ONLY_AUTHORS = '*No validator voted: every validator wrote this finding itself.*';
+export const NOTE_NO_VALIDATOR_CONFIGURED = '*No validator is configured, so no validator checked this finding.*';
+export const NOTE_VALIDATION_FAILED = '*Validation failed, so no validator checked this finding.*';
+export const NOTE_PI_DID_NOT_CHECK = '**pi:** did not check this finding against the code.';
+
 /**
  * Render vote entries as PR-comment markdown, grouped by stance:
  * a "Valid finding" section for relevant=true votes and a "Not
  * important" section for relevant=false. No-response entries are
- * omitted (they carry no signal for the reader).
+ * omitted (they carry no signal for the reader). When no entry has a vote,
+ * the notes say that no validator answered or that only authors were left.
  */
 export function formatValidationNotes(entries: IVoteEntry[]): string {
   const valid: IVoteEntry[] = [];
@@ -105,6 +114,10 @@ export function formatValidationNotes(entries: IVoteEntry[]): string {
   for (const e of entries) {
     if (e.relevant === true) valid.push(e);
     else if (e.relevant === false) noise.push(e);
+  }
+
+  if (valid.length === 0 && noise.length === 0) {
+    return entries.length > 0 ? NOTE_NO_VALIDATOR_ANSWERED : NOTE_ONLY_AUTHORS;
   }
 
   const render = (e: IVoteEntry): string => {
@@ -142,9 +155,9 @@ export type IPiVerifier = (
 
 /**
  * Render a judge's final decision for a pi-grounded split finding: the same
- * round-1 vote summary `formatValidationNotes` produces, plus (when available)
- * the evidence pi found by checking the real code, plus the judge's own
- * one-line rationale. Replaces the round-2 vote summary for findings judged
+ * round-1 vote summary `formatValidationNotes` produces, plus the evidence pi
+ * found by checking the real code (or a line that pi did not check), plus the
+ * judge's own one-line rationale. Replaces the round-2 vote summary for findings judged
  * this way — see `MultiModelValidator.judgeWithPiEvidence`.
  */
 export function formatJudgedValidationNotes(
@@ -155,12 +168,12 @@ export function formatJudgedValidationNotes(
   /** Which model ran pi for this verification (`reviewModels[0]`, not configurable per role). Null when unknown. */
   piModelName: string | null,
 ): string {
-  const blocks: string[] = [];
-  const base = formatValidationNotes(round1Entries);
-  if (base) blocks.push(base);
+  const blocks: string[] = [formatValidationNotes(round1Entries)];
   if (piEvidence) {
     const piLabel = piModelName ? `pi (${piModelName})` : 'pi';
     blocks.push(`**${piLabel} verified against the code:** ${piEvidence.evidence}`);
+  } else {
+    blocks.push(NOTE_PI_DID_NOT_CHECK);
   }
   blocks.push(`**${judgeName} says:** ${judgeThought}`);
   return blocks.join('\n\n');
@@ -282,7 +295,7 @@ export class MultiModelValidator {
   ): Promise<IValidationResult> {
     if (findings.length === 0 || this.models.length === 0) {
       return {
-        findings: findings.map((f) => ({ ...f, validationNotes: '' })),
+        findings: findings.map((f) => ({ ...f, validationNotes: NOTE_NO_VALIDATOR_CONFIGURED })),
         usage: [],
         discardedRound1: 0,
         discardedRound2: 0,
@@ -310,7 +323,7 @@ export class MultiModelValidator {
 
     for (let i = 0; i < findings.length; i++) {
       const votes = round1Votes.get(i);
-      const notes = votes ? formatValidationNotes(votes.entries) : '';
+      const notes = formatValidationNotes(votes?.entries ?? []);
       if (votes && votes.totalResponses > 0 && votes.votes === 0) {
         LogSink.debug(`Finding ${i} filtered (round 1): all voters say noise`, TraceTags.PI);
         discardedRound1++;
@@ -579,7 +592,8 @@ export class MultiModelValidator {
           }
           if (parsedResults) {
             for (const r of parsedResults) {
-              if (r.index < 0 || r.index >= localIndices.length) continue;
+              if (!Number.isInteger(r.index) || r.index < 0 || r.index >= localIndices.length) continue;
+              if (responded.has(r.index)) continue;
               responded.add(r.index);
               const gi = localIndices[r.index];
               const entry = ensure(gi);
@@ -687,7 +701,8 @@ export class MultiModelValidator {
           const parsed = parseWithSchema(response.content, FindingsValidationSchema);
           if (parsed) {
             for (const r of parsed.results) {
-              if (r.index < 0 || r.index >= localIndices.length) continue;
+              if (!Number.isInteger(r.index) || r.index < 0 || r.index >= localIndices.length) continue;
+              if (responded.has(r.index)) continue;
               responded.add(r.index);
               const gi = localIndices[r.index];
               const entry = ensure(gi);
@@ -776,22 +791,16 @@ export class MultiModelValidator {
     const judge = this.judgeModel ?? this.models[0];
 
     for (const group of groups) {
-      const keepConservatively = (indices: number[]): void => {
+      const keepConservatively = (indices: number[], situation: string): void => {
         for (const gi of indices) {
-          kept.push({ ...findings[gi], validationNotes: formatValidationNotes(round1Votes.get(gi)?.entries ?? []) });
+          const notes = [formatValidationNotes(round1Votes.get(gi)?.entries ?? []), `*${situation}*`];
+          kept.push({ ...findings[gi], validationNotes: notes.join('\n\n') });
         }
       };
 
-      // The judge is a single model, unlike round 1/2 where excluding the
-      // author still leaves other voters. Here there is no one else to ask,
-      // so a finding the judge itself authored can't be judged independently
-      // — conservatively keep it instead (same "no independent voter
-      // available" philosophy as the sole-validator-is-author case above).
-      const judgeable = group.indices.filter((gi) => !isAuthoredBy(findings[gi], judge.name));
-      const selfAuthored = group.indices.filter((gi) => isAuthoredBy(findings[gi], judge.name));
-      keepConservatively(selfAuthored);
-
-      if (judgeable.length === 0) continue;
+      // The judge decides on every finding, also on findings it authored
+      // itself: a skipped finding would post without any tie-break.
+      const judgeable = group.indices;
 
       try {
         const items = judgeable.map((gi, local) => {
@@ -822,7 +831,10 @@ export class MultiModelValidator {
         const parsed = parseWithSchema(response.content, FindingsValidationSchema);
         if (!parsed) {
           LogSink.warn(`Judge returned unparseable response, keeping this group's findings conservatively`, TraceTags.PI);
-          keepConservatively(judgeable);
+          keepConservatively(
+            judgeable,
+            `Judge ${judge.name} gave an answer that could not be read, so no judge decided.`,
+          );
           continue;
         }
 
@@ -839,7 +851,8 @@ export class MultiModelValidator {
                 round1Votes.get(gi)?.entries ?? [],
                 piResults.get(gi),
                 r.thought,
-                judge.name,
+                // The judge decides on its own findings too: say so, since it is not independent there.
+                isAuthoredBy(findings[gi], judge.name) ? `${judge.name} (also an author of this finding)` : judge.name,
                 piModelName,
               ),
             });
@@ -850,14 +863,14 @@ export class MultiModelValidator {
         }
         // Any finding the judge's response omitted: conservative keep, same
         // fail-safe philosophy as "no votes = keep" elsewhere in this file.
-        for (let local = 0; local < judgeable.length; local++) {
-          if (decided.has(local)) continue;
-          const gi = judgeable[local];
-          kept.push({ ...findings[gi], validationNotes: formatValidationNotes(round1Votes.get(gi)?.entries ?? []) });
+        const omitted = judgeable.filter((_, local) => !decided.has(local));
+        if (omitted.length > 0) {
+          LogSink.warn(`Judge omitted ${omitted.length} finding(s), keeping them conservatively`, TraceTags.PI);
+          keepConservatively(omitted, `Judge ${judge.name} did not answer for this finding.`);
         }
       } catch (err) {
         LogSink.warn(`Judge call failed, keeping this group's findings conservatively: ${err}`, TraceTags.PI);
-        keepConservatively(judgeable);
+        keepConservatively(judgeable, `The call to judge ${judge.name} failed, so no judge decided.`);
       }
     }
 
@@ -1134,8 +1147,11 @@ export class MultiModelValidator {
 
         const parsed = parseWithSchema(response.content, FindingsValidationSchema);
         if (parsed) {
+          const responded = new Set<number>();
           for (const r of parsed.results) {
-            if (r.index < 0 || r.index >= suggestions.length) continue;
+            if (!Number.isInteger(r.index) || r.index < 0 || r.index >= suggestions.length) continue;
+            if (responded.has(r.index)) continue;
+            responded.add(r.index);
             if (!votes.has(r.index)) votes.set(r.index, { entries: [], votes: 0, totalResponses: 0 });
             const entry = votes.get(r.index)!;
             entry.entries.push({
@@ -1160,7 +1176,12 @@ export class MultiModelValidator {
 
   public async validateFix(userRequest: string, diff: string): Promise<IFixValidationResult> {
     if (this.models.length === 0) {
-      return { approved: true, summary: 'No validation models configured.', usage: [] };
+      return {
+        approved: false,
+        summary: 'No validator is configured, so no validator checked the fix.',
+        usage: [],
+        noValidatorAnswered: true,
+      };
     }
 
     const allUsage: IModelUsage[] = [];
@@ -1198,7 +1219,12 @@ export class MultiModelValidator {
     }
 
     if (results.length === 0) {
-      return { approved: true, summary: 'No validators responded — skipping validation.', usage: allUsage };
+      return {
+        approved: false,
+        summary: 'No validator answered, so no validator checked the fix.',
+        usage: allUsage,
+        noValidatorAnswered: true,
+      };
     }
 
     const approved = results.every((r) => !r.needsChange);

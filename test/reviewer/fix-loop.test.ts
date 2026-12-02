@@ -45,11 +45,20 @@ describe('runFixValidationLoop', () => {
     execSyncMock.mockReset();
   });
 
-  it('skips validation entirely when the validator has no models', async () => {
-    const d = deps({ validator: { hasModels: false } as never });
-    const result = await runFixValidationLoop(d, 'req', '', '/repo', undefined, false);
-    expect(result).toEqual({ earlyReturn: null, usage: [] });
-    expect(execSyncMock).not.toHaveBeenCalled();
+  it('drops the change without a revision when no validator answers', async () => {
+    execSyncMock.mockImplementation((cmd: string) => (cmd.startsWith('git status') ? ' M src/a.ts' : 'diff'));
+    const d = deps();
+    (d.validator as never as { validateFix: ReturnType<typeof vi.fn> }).validateFix.mockResolvedValue({
+      approved: false,
+      summary: 'No validator answered, so no validator checked the fix.',
+      usage: [],
+      noValidatorAnswered: true,
+    });
+    const result = await runFixValidationLoop(d, 'req', 'orig', '/repo', undefined, false);
+    expect(result.earlyReturn).toBe('Fix not applied: No validator answered, so no validator checked the fix.');
+    const pi = d.primaryModel!.pi as never as { fix: ReturnType<typeof vi.fn> };
+    expect(pi.fix).not.toHaveBeenCalled();
+    expect(execSyncMock.mock.calls.map((c) => c[0])).toContain('git checkout -- .');
   });
 
   it('returns "No changes were needed." when the working tree is clean', async () => {

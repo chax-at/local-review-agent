@@ -40,9 +40,6 @@ export async function runFixValidationLoop(
   generateFixPrompts: boolean | undefined,
 ): Promise<IFixLoopResult> {
   const { validator, primaryModel, label } = deps;
-  if (!validator.hasModels) {
-    return { earlyReturn: null, usage: [] };
-  }
 
   LogSink.info(
     `${label} fix: active validators (${validator.modelNames.length}): ${validator.modelNames.join(', ')}`,
@@ -76,6 +73,13 @@ export async function runFixValidationLoop(
     const currentDiff = workingTreeDiff();
     const result = await validator.validateFix(userMessage, currentDiff);
     allUsage.push(...result.usage);
+
+    // Nobody checked the change: drop it instead of asking pi to revise blindly.
+    if (result.noValidatorAnswered) {
+      LogSink.warn(`${label}: no validator answered (round ${round}), dropping the unchecked fix`, TraceTags.REVIEWER);
+      resetWorkingTree();
+      return { earlyReturn: `Fix not applied: ${result.summary}`, usage: allUsage };
+    }
 
     if (result.approved) {
       LogSink.info(`${label}: fix approved by validators (round ${round})`, TraceTags.REVIEWER);

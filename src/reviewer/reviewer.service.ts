@@ -18,6 +18,7 @@ import type { IModelUsage, IAuthoredFinding } from '../types';
 import { filterExcludedFindings } from './finding-filter';
 import {
   MultiModelValidator,
+  NOTE_VALIDATION_FAILED,
   type IValidatedFinding,
   type IFollowUpInfoGatherer,
   type IFixProposal,
@@ -487,7 +488,7 @@ export class ReviewerService {
     }
     if (!result) return 'skipped';
 
-    const { allFindings, reviewUsage, chunks, fullDiff } = result;
+    const { allFindings, reviewUsage, chunks, fullDiff, failedRuns } = result;
 
     // Pick the per-PR validator subset now (after the review) so we can prefer
     // validators that did NOT author findings here: a model can't vote on its
@@ -502,19 +503,26 @@ export class ReviewerService {
       );
     }
 
-    const { validationUsage, validatedFindings, allComments, discardedRound1, discardedRound2, skippedLargeFiles } =
-      await this.postFindings(
-        project,
-        slug,
-        prId,
-        allFindings,
-        chunks,
-        fullDiff,
-        sourceBranch,
-        activeValidator,
-        existingComments,
-        dockerImage,
-      );
+    const {
+      validationUsage,
+      validatedFindings,
+      allComments,
+      discardedRound1,
+      discardedRound2,
+      skippedLargeFiles,
+      failedComments,
+    } = await this.postFindings(
+      project,
+      slug,
+      prId,
+      allFindings,
+      chunks,
+      fullDiff,
+      sourceBranch,
+      activeValidator,
+      existingComments,
+      dockerImage,
+    );
 
     // Best-effort: inline comments are already posted and the PR's review state
     // will be saved by the poller, so a failing summary must not throw here —
@@ -532,6 +540,8 @@ export class ReviewerService {
         discardedRound1,
         discardedRound2,
         skippedLargeFiles,
+        failedRuns,
+        failedComments,
         activeValidator,
         generateFixPrompts,
         sourceCommit,
@@ -557,6 +567,8 @@ export class ReviewerService {
     reviewUsage: IModelUsage[];
     chunks: ReturnType<typeof splitDiffByFile>;
     fullDiff: string;
+    /** "model (role)" of each review run that failed. */
+    failedRuns: string[];
   } | null> {
     this.git.cloneOrFetch(project, slug);
 
@@ -670,6 +682,7 @@ export class ReviewerService {
 
     const allFindings: IAuthoredFinding[] = [];
     const reviewUsage: IModelUsage[] = [];
+    const failedRuns: string[] = [];
     for (const { model: rm, role } of runs) {
       // Each run blocks the event loop for minutes — tick before every one.
       this.heartbeat();
@@ -689,6 +702,7 @@ export class ReviewerService {
         reviewUsage.push(this.toModelUsage(rm, batch.usage, role));
       } catch (err) {
         LogSink.warn(`PR #${prId}: review model ${rm.name} (role ${role}) failed: ${err}`, TraceTags.REVIEWER);
+        failedRuns.push(`${rm.name} (${role})`);
       }
     }
 
@@ -714,7 +728,7 @@ export class ReviewerService {
       LogSink.info(`PR #${prId}: no issues found across ${runs.length} review run(s)`, TraceTags.REVIEWER);
     }
 
-    return { allFindings, reviewUsage, chunks, fullDiff };
+    return { allFindings, reviewUsage, chunks, fullDiff, failedRuns };
   }
 
   private async postFindings(
@@ -735,6 +749,7 @@ export class ReviewerService {
     discardedRound1: number;
     discardedRound2: number;
     skippedLargeFiles: string[];
+    failedComments: number;
   }> {
     // Existing-comment dedup now happens upstream: the reviewers were shown all
     // existing comments and asked not to re-raise already-addressed issues, so
@@ -911,6 +926,7 @@ export class ReviewerService {
         }
       } catch (err) {
         LogSink.warn(`PR #${prId}: finding validation failed, keeping all: ${err}`, TraceTags.REVIEWER);
+        validatedFindings = dedupedFindings.map((f) => ({ ...f, validationNotes: NOTE_VALIDATION_FAILED }));
       }
     }
 
@@ -1061,7 +1077,15 @@ export class ReviewerService {
         `${c.authorUsername} on ${c.anchor?.path ?? 'general'}${c.anchor?.line ? `:${c.anchor.line}` : ''}: ${c.text.slice(0, 300)}`,
     );
 
-    return { validationUsage, validatedFindings, allComments, discardedRound1, discardedRound2, skippedLargeFiles };
+    return {
+      validationUsage,
+      validatedFindings,
+      allComments,
+      discardedRound1,
+      discardedRound2,
+      skippedLargeFiles,
+      failedComments: failed,
+    };
   }
 
   private async postSummary(
@@ -1076,6 +1100,10 @@ export class ReviewerService {
     discardedRound1: number,
     discardedRound2: number,
     skippedLargeFiles: string[],
+    /** "model (role)" of each review run that failed. */
+    failedRuns: string[],
+    /** Number of inline comments that could not be posted. */
+    failedComments: number,
     activeValidator: MultiModelValidator,
     generateFixPrompts?: boolean,
     sourceCommit?: string,
@@ -1118,13 +1146,25 @@ export class ReviewerService {
         ? `\n\n*Validators discarded ${totalDiscarded} finding(s) (${discardedRound1} round 1, ${discardedRound2} deliberation)*`
         : '';
 
+    // Steps that did not run completely.
+    const summaryNotes: string[] = [];
+    if (failedRuns.length > 0) {
+      summaryNotes.push(
+        `${failedRuns.length} review run(s) failed, so their findings are missing: ${failedRuns.join(', ')}.`,
+      );
+    }
+    if (failedComments > 0) {
+      summaryNotes.push(`${failedComments} of ${n} inline comment(s) could not be posted.`);
+    }
+    const notesLine = summaryNotes.map((note) => `\n\n*${note}*`).join('');
+
     const usage = [...reviewUsage, ...validatorUsage];
     recordModelUsage(usage);
     const footer = formatTokenFooter(usage);
     // Hidden marker so a restarted daemon can detect this commit was already
     // reviewed even if its local state was lost (see reviewPr's skip guard).
     const marker = sourceCommit ? `\n\n${reviewCommitMarker(sourceCommit)}` : '';
-    const commentBody = `${header}\n\n${breakdown}${skippedLine}${fixPromptsSection}${discardLine}\n\n${footer}${marker}`;
+    const commentBody = `${header}\n\n${breakdown}${skippedLine}${notesLine}${fixPromptsSection}${discardLine}\n\n${footer}${marker}`;
     await this.provider.postGeneralComment(project, slug, prId, commentBody);
   }
 
